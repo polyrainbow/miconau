@@ -1,8 +1,10 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
+use unicode_normalization::UnicodeNormalization;
 use lofty::file::FileType;
 use lofty::prelude::*;
 use lofty::probe::Probe;
@@ -209,7 +211,116 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 /// and the Windows trash folders found on drives that were used on Windows,
 /// spelled `$RECYCLE.BIN` or `$Recycle.Bin` depending on the drive.
 fn is_skipped_name(name: &str) -> bool {
-    name.starts_with('.') || name.to_uppercase().contains("$RECYCLE.BIN")
+    is_dotfile(name) || name.to_uppercase().contains("$RECYCLE.BIN")
+}
+
+/// A leading dot hides a file, but it is also how some titles begin:
+/// "...And You Will Know Us by the Trail of Dead", "...Hits", ".38 Special".
+/// What actually needs hiding (`.DS_Store`, the `._01.mp3` AppleDouble files
+/// macOS leaves on foreign drives, `.Trashes`, `.git`) has a letter or an
+/// underscore after the dot; those titles have another dot or a digit.
+fn is_dotfile(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next() == Some('.') && !matches!(chars.next(), Some(next) if next == '.' || next.is_ascii_digit())
+}
+
+/// How names are compared when a playlist entry doesn't spell a file exactly.
+/// Unicode-normalized, because M3U files written on macOS spell "ü" as "u"
+/// plus a combining diaeresis while the file on disk has the single character
+/// (or the other way round), which are different bytes to Linux. And
+/// case-insensitive, because M3U files written on Windows never had to get the
+/// case right.
+fn name_key(name: &str) -> String {
+    name.nfc().flat_map(char::to_lowercase).collect()
+}
+
+/// The names in a folder, each with its `name_key`, read once per folder for
+/// all entries of a playlist.
+type Listings = HashMap<PathBuf, Vec<(String, String)>>;
+
+fn listing<'a>(listings: &'a mut Listings, dir: &Path) -> &'a [(String, String)] {
+    listings.entry(dir.to_path_buf()).or_insert_with(|| {
+        let mut names: Vec<(String, String)> = fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| !is_skipped_name(name))
+            .map(|name| (name_key(&name), name))
+            .collect();
+        // Sorted so a loose match is always the same one.
+        names.sort_by(|a, b| a.1.cmp(&b.1));
+        names
+    })
+}
+
+/// Finds the track a playlist entry means, given as a path relative to the
+/// library root, and returns it spelled the way it is on disk. Each component
+/// is matched exactly if it can be, otherwise by `name_key`; the file itself
+/// may also have a different audio extension, for playlists of `.wav` files
+/// whose tracks were converted to `.flac` since.
+///
+/// Matching against the folder listing rather than asking the file system is
+/// what returns the disk's spelling: macOS answers yes for a file in the
+/// wrong case, and the scan's own paths would then not compare equal.
+fn locate(
+    root: &Path,
+    relative: &Path,
+    allowed_extensions: &[&str],
+    listings: &mut Listings,
+) -> Option<PathBuf> {
+    let components: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let mut found = PathBuf::new();
+    for (i, component) in components.iter().enumerate() {
+        let is_file = i + 1 == components.len();
+        let dir = root.join(&found);
+        let fits = |name: &str| {
+            let path = dir.join(name);
+            if is_file { path.is_file() } else { path.is_dir() }
+        };
+        let names = listing(listings, &dir);
+        let key = name_key(component);
+        let name = names
+            .iter()
+            .find(|(_, name)| name == component && fits(name))
+            .or_else(|| names.iter().find(|(name_key, name)| *name_key == key && fits(name)))
+            .or_else(|| {
+                if !is_file {
+                    return None;
+                }
+                let stem = |name: &str| -> Option<String> {
+                    Some(name_key(&Path::new(name).file_stem()?.to_string_lossy()))
+                };
+                let wanted = stem(component)?;
+                names.iter().find(|(_, name)| {
+                    has_extension(Path::new(name), allowed_extensions)
+                        && stem(name).as_ref() == Some(&wanted)
+                        && fits(name)
+                })
+            })?;
+        found.push(&name.1);
+    }
+    Some(found)
+}
+
+/// For an absolute entry: its components without the drive letter, if it has
+/// one. A playlist written on another machine names tracks by where they were
+/// there (`D:\Musik\Artist\Album\01.mp3`), which means nothing here except
+/// for its tail.
+fn absolute_entry_parts(entry: &str) -> Option<Vec<&str>> {
+    let is_drive = |part: &str| {
+        let bytes = part.as_bytes();
+        bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    let parts: Vec<&str> = entry.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    match parts.first() {
+        Some(first) if is_drive(first) => Some(parts[1..].to_vec()),
+        _ if entry.starts_with('/') => Some(parts),
+        _ => None,
+    }
 }
 
 /// The text of an M3U file. `.m3u8` is UTF-8 by definition, but plain `.m3u`
@@ -269,15 +380,22 @@ fn normalize(path: &Path) -> PathBuf {
 /// are kept: everything the web UI lists can be downloaded, so a Playlist
 /// must not reach outside the library folder.
 ///
+/// Entries are matched loosely (see `locate`), and an absolute path that
+/// doesn't lead into the library is tried by its tail, longest first, against
+/// the library root and the playlist's own folder: `D:\Musik\Artist\01.mp3`
+/// finds `Musik/Artist/01.mp3` in the library, and a playlist that named its
+/// tracks by the folder they were ripped to still finds them next to itself.
+///
 /// The returned path is spelled the way the scan spells it (the library
-/// folder joined with the relative path), so it compares equal to the same
-/// track found in its Folder.
+/// folder joined with the relative path as it is on disk), so it compares
+/// equal to the same track found in its Folder.
 fn resolve_playlist_entry(
     line: &str,
     playlist_dir: &Path,
     root: &Path,
     absolute_root: &Path,
     allowed_extensions: &[&str],
+    listings: &mut Listings,
 ) -> Result<PathBuf, &'static str> {
     let entry = if let Some(path) = line.strip_prefix("file://") {
         percent_decode(path)
@@ -288,29 +406,52 @@ fn resolve_playlist_entry(
     };
     // Playlists written on Windows separate folders with backslashes.
     let entry = entry.replace('\\', "/");
-
-    let absolute = std::path::absolute(playlist_dir.join(entry))
-        .map_err(|_| "not a valid path")?;
-    let relative = normalize(&absolute)
-        .strip_prefix(absolute_root)
-        .map_err(|_| "outside the library")?
-        .to_path_buf();
-
-    let skipped_folder = relative
-        .components()
-        .any(|component| is_skipped_name(&component.as_os_str().to_string_lossy()));
-    if skipped_folder {
-        return Err("in a folder the library skips");
-    }
-    if !has_extension(&relative, allowed_extensions) {
+    if !has_extension(Path::new(&entry), allowed_extensions) {
         return Err("not a supported audio file");
     }
 
-    let path = root.join(relative);
-    if !path.is_file() {
-        return Err("file not found");
+    let absolute_parts = absolute_entry_parts(&entry);
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut outside = false;
+    // A drive letter means nothing here, so such an entry only has its tail.
+    let has_drive = absolute_parts.is_some() && !entry.starts_with('/');
+    if !has_drive {
+        let absolute = std::path::absolute(playlist_dir.join(&entry))
+            .map_err(|_| "not a valid path")?;
+        match normalize(&absolute).strip_prefix(absolute_root) {
+            Ok(relative) => candidates.push(relative.to_path_buf()),
+            Err(_) => outside = true,
+        }
     }
-    Ok(path)
+    if let Some(parts) = absolute_parts.filter(|parts| !parts.contains(&"..")) {
+        let own_folder = playlist_dir.strip_prefix(root).unwrap_or(Path::new(""));
+        for start in 0..parts.len() {
+            let tail: PathBuf = parts[start..].iter().collect();
+            candidates.push(tail.clone());
+            candidates.push(own_folder.join(tail));
+        }
+    }
+
+    let in_skipped_folder = |relative: &Path| {
+        relative
+            .components()
+            .any(|component| is_skipped_name(&component.as_os_str().to_string_lossy()))
+    };
+    let mut reason = if outside { "outside the library" } else { "file not found" };
+    for (i, relative) in candidates.iter().enumerate() {
+        if in_skipped_folder(relative) {
+            // Only the entry as written says anything about why it failed;
+            // the tails are guesses.
+            if i == 0 && !outside {
+                reason = "in a folder the library skips";
+            }
+            continue;
+        }
+        if let Some(found) = locate(root, relative, allowed_extensions, listings) {
+            return Ok(root.join(found));
+        }
+    }
+    Err(reason)
 }
 
 /// Reads an M3U file into a Playlist. Returns None when nothing in it is
@@ -333,6 +474,7 @@ fn read_playlist(
     };
     let playlist_dir = path.parent()?;
     let absolute_root = normalize(&std::path::absolute(root).ok()?);
+    let mut listings = Listings::new();
 
     let mut entries: Vec<PathBuf> = Vec::new();
     for line in decode_playlist(&bytes).lines() {
@@ -342,7 +484,7 @@ fn read_playlist(
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        match resolve_playlist_entry(line, playlist_dir, root, &absolute_root, allowed_extensions) {
+        match resolve_playlist_entry(line, playlist_dir, root, &absolute_root, allowed_extensions, &mut listings) {
             Ok(entry) => entries.push(entry),
             Err(reason) => println!("Skipping {:?} in playlist {:?}: {}", line, path, reason),
         }
@@ -901,6 +1043,27 @@ mod tests {
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].title, "Album");
         assert_eq!(sources[0].tracks.len(), 1);
+    }
+
+    #[test]
+    fn keeps_titles_that_start_with_dots() {
+        let library = TempLibrary::new("dotted-titles");
+        library
+            .file("...And You Will Know Us/IX/01.flac", "")
+            .file("Phil Collins/...Hits/01.mp3", "")
+            .file(".38 Special/Rockin' into the Night/01.mp3", "")
+            .file(".DS_Store", "")
+            .file(".Trashes/501/01.mp3", "")
+            .file("._Album/01.mp3", "");
+
+        assert_eq!(
+            library.source_titles(),
+            vec![
+                title(&["...And You Will Know Us", "IX"]),
+                title(&[".38 Special", "Rockin' into the Night"]),
+                title(&["Phil Collins", "...Hits"]),
+            ]
+        );
     }
 
     #[test]
@@ -1472,6 +1635,99 @@ mod tests {
             .find(|playlist| playlist.title == title(&["Lists", "Mix"]))
             .unwrap();
         assert_eq!(relative_tracks(&library, mix), vec!["Album/01.mp3"]);
+    }
+
+    #[test]
+    fn playlist_matches_entries_loosely_and_returns_the_disk_spelling() {
+        let library = TempLibrary::new("playlist-loose");
+        library
+            // NFC on disk, as Linux tools write it
+            .file("Das Bo/T\u{fc}rlich.flac", "")
+            // NFD on disk, as files copied from a Mac arrive
+            .file("Mo\u{308}tley Cru\u{308}e/Kickstart.mp3", "")
+            .file("the killermeters/twisted wheel.mp3", "")
+            .file("Tron/01 - Overture.flac", "")
+            .file("Tron/02 - The Grid.wav", "")
+            .file("Tron/02 - The Grid.flac", "")
+            .file("...Hits/01.mp3", "");
+        library.file(
+            "Lists/Mix.m3u8",
+            &[
+                // NFD in the playlist, as macOS writes it
+                "../Das Bo/Tu\u{308}rlich.flac",
+                // NFC in the playlist
+                "../M\u{f6}tley Cr\u{fc}e/Kickstart.mp3",
+                // Windows never minded the case
+                "..\\The Killermeters\\Twisted Wheel.MP3",
+                // converted to FLAC since
+                "../Tron/01 - Overture.wav",
+                // an exact spelling still wins
+                "../Tron/02 - The Grid.wav",
+                "../...Hits/01.mp3",
+            ]
+            .join("\n"),
+        );
+
+        let scanned = library.scan();
+        let found = playlists(&scanned);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            relative_tracks(&library, found[0]),
+            vec![
+                "Das Bo/T\u{fc}rlich.flac",
+                "Mo\u{308}tley Cru\u{308}e/Kickstart.mp3",
+                "the killermeters/twisted wheel.mp3",
+                "Tron/01 - Overture.flac",
+                "Tron/02 - The Grid.wav",
+                "...Hits/01.mp3",
+            ]
+        );
+    }
+
+    /// Spelled on disk, a loosely matched ripper playlist still compares equal
+    /// to its own Folder's tracks, so it is still dropped.
+    #[test]
+    fn a_loosely_matched_playlist_of_its_own_folder_is_dropped() {
+        let library = TempLibrary::new("playlist-loose-ripper");
+        library
+            .file("Album/01 - salty dog.mp3", "")
+            .file("Album/ALBUM.M3U", "01 - Salty Dog.MP3\r\n");
+
+        assert_eq!(library.source_titles(), vec!["Album"]);
+    }
+
+    #[test]
+    fn playlist_finds_absolute_paths_from_other_machines_by_their_tail() {
+        let library = TempLibrary::new("playlist-foreign");
+        library
+            .file("Musik/A-Z/U2/Beautiful Day.mp3", "")
+            .file("Musik/Mixes/Moves.mp3", "")
+            .file("B/Other/03.mp3", "");
+        library.file(
+            "Musik/Mixes/Mix.m3u",
+            &[
+                // the library root was D:\ on the machine that wrote it
+                "D:\\Musik\\A-Z\\U2\\Beautiful Day.mp3",
+                // ripped to a folder that has since moved next to the playlist
+                "C:\\Users\\Dad\\Desktop\\2010 - Together\\Moves.mp3",
+                "file:///D:/Musik/A-Z/U2/Beautiful%20Day.mp3",
+                "/Volumes/Old Disk/B/Other/03.mp3",
+                // a tail that isn't in the library is still not found
+                "D:\\Elsewhere\\Gone.mp3",
+            ]
+            .join("\r\n"),
+        );
+
+        let scanned = library.scan();
+        assert_eq!(
+            relative_tracks(&library, playlists(&scanned)[0]),
+            vec![
+                "Musik/A-Z/U2/Beautiful Day.mp3",
+                "Musik/Mixes/Moves.mp3",
+                "Musik/A-Z/U2/Beautiful Day.mp3",
+                "B/Other/03.mp3",
+            ]
+        );
     }
 
     #[test]

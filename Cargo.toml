@@ -19,6 +19,7 @@ tower = "0.5.2"
 tower-http = { version = "0.5.0", features = ["fs"] }
 futures-util = "0.3.31"
 lofty = "0.22"
+unicode-normalization = "0.1"
 
 [[bin]]
 name = "miconau"

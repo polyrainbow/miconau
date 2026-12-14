@@ -47,13 +47,16 @@ web UI:
 
 ## Playlists
 
-`.m3u` and `.m3u8` files anywhere in the library are played as playlists,
-sorted in among the folders by their path (without the extension). Entries can
-be relative to the playlist file, absolute, or `file://` URLs, with `/` or `\`
-between folders. Only audio files inside the library folder are played; URLs,
-missing files and nested playlists are skipped and logged. A playlist that only
-lists the tracks of its own folder, like the `Album.m3u` many rippers write, is
-skipped, since the folder already plays those.
+`.m3u` and `.m3u8` files anywhere in the library are played as playlists, sorted
+in among the folders by their path (without the extension). Entries can be
+relative to the playlist file, absolute, or `file://` URLs, with `/` or `\`
+between folders. Names don't have to match exactly: case, Unicode normalization
+(playlists written on a Mac) and the audio extension may differ, and absolute
+paths from another machine (`D:\Musik\Artist\01.mp3`) are found by their tail in
+the library or next to the playlist. Only audio files inside the library folder
+are played; URLs, missing files and nested playlists are skipped and logged. A
+playlist that only lists the tracks of its own folder, like the `Album.m3u` many
+rippers write, is skipped, since the folder already plays those.
 
 ## List available audio devices
 
