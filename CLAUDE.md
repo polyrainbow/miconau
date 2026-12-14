@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A MIDI-controlled audio player: white keys play albums/streams, black keys are transport controls. mpv does the actual playback, driven over its JSON IPC socket. An optional web UI exposes the same controls plus a queue and playlist upload. Linux/macOS only (Windows unsupported).
+A MIDI-controlled audio player: white keys play folders/streams, black keys are transport controls. mpv does the actual playback, driven over its JSON IPC socket. An optional web UI exposes the same controls plus a queue and folder upload. Vocabulary (Folder, Playlist, Source, …) is in `GLOSSARY.md`; ADRs in `docs/adr/`. Linux/macOS only (Windows unsupported).
 
 ## Commands
 
@@ -31,25 +31,25 @@ Everything hangs off one `Arc<Mutex<Player>>` shared by four concurrent parts:
 
 - **main thread** (`main.rs`) — blocking `mpsc` loop receiving `MainThreadEvent::MIDIEvent`, dispatched through `utils::handle_midi_key_press`.
 - **MIDI callback** (`midi_listener/`) — midir thread, forwards note-on messages into the channel.
-- **library scan** (`spawn_library_scan` in `main.rs`) — a plain OS thread, not a tokio task, because the scan is long and fully blocking. Calls `library::scan_playlists` with a callback that takes the lock per playlist and inserts it via `Library::insert_playlist`, so the library is progressively playable while scanning. Notifications to the web UI are coalesced to one every `SCAN_NOTIFY_INTERVAL`.
-- **mpv event listener** (`spawn_mpv_event_listener` in `player/`) — second mpv IPC connection on its own thread; on `StartFile` it calls `Player::on_track_started`, on `Idle` (playlist played out, stream dropped, stop) `Player::on_idle`; both spin on `try_lock`. `on_idle` re-checks mpv's `idle-active` before showing Stopped, because a stop's `Idle` can be handled after the next key has already loaded a file.
+- **library scan** (`spawn_library_scan` in `main.rs`) — a plain OS thread, not a tokio task, because the scan is long and fully blocking. Calls `library::scan_sources` with a callback that takes the lock per source and inserts it via `Library::insert_source`, so the library is progressively playable while scanning. Notifications to the web UI are coalesced to one every `SCAN_NOTIFY_INTERVAL`.
+- **mpv event listener** (`spawn_mpv_event_listener` in `player/`) — second mpv IPC connection on its own thread; on `StartFile` it calls `Player::on_track_started`, on `Idle` (mpv's playlist played out, stream dropped, stop) `Player::on_idle`; both spin on `try_lock`. `on_idle` re-checks mpv's `idle-active` before showing Stopped, because a stop's `Idle` can be handled after the next key has already loaded a file.
 - **axum server** (`web.rs`) — tokio tasks, `/api/*` routes plus static files.
 
 The player never blocks the lock on disk I/O. Anything that reads files while serving (cover art, upload rescan) clones the path out of the library, drops the lock, and does the read in `spawn_blocking`.
 
 ### Key invariants
 
-**Source indices.** White keys map to a single flat index space: streams first, then playlists (`utils::resolve_source`). Streams are loaded *before* the scan starts so playlist keys don't shift as playlists arrive. They come from `--streams-folder`, which is optional and unrelated to the library folder — `Library::new` deliberately leaves `streams` empty, so anything replacing a library wholesale (the upload rescan in `web.rs`) has to carry the streams across itself. These counts are `usize` deliberately — a `u8` truncated libraries over 255 sources; there's a regression test for it.
+**Source indices.** White keys map to a single flat index space: streams first, then `Library::sources` (`utils::resolve_source`). Streams are loaded *before* the scan starts so source keys don't shift as sources arrive. They come from `--streams-folder`, which is optional and unrelated to the library folder — `Library::new` deliberately leaves `streams` empty, so anything replacing a library wholesale (the upload rescan in `web.rs`) has to carry the streams across itself. These counts are `usize` deliberately — a `u8` truncated libraries over 255 sources; there's a regression test for it.
 
-**Playlist index stability.** `GET /api/playlists?filter=` numbers playlists *before* filtering, so an index always addresses the same playlist regardless of the filter. Filtering runs server-side because the track titles it searches are only fetched into the browser one playlist at a time.
+**Source index stability.** `GET /api/sources?filter=` numbers sources *before* filtering, so an index always addresses the same source regardless of the filter. Filtering runs server-side because the track titles it searches are only fetched into the browser one source at a time.
 
-**mpv is never handed a folder.** `play_playlist` loads the first track with `Replace` and appends the rest one by one, so mpv's playlist is exactly the library's tracks. Handed the playlist folder instead, mpv enumerates it itself (`--directory-filter-types` defaults to video,audio,image,archive,playlist) and plays everything the scan filtered out — the `cover.jpg` in every album folder included — while `queue` still mirrors only the scanned tracks.
+**mpv is never handed a folder.** `play_source` loads the first track with `Replace` and appends the rest one by one, so mpv's playlist is exactly the library's tracks. Handed the folder instead, mpv enumerates it itself (`--directory-filter-types` defaults to video,audio,image,archive,playlist) and plays everything the scan filtered out — the `cover.jpg` in every album folder included — while `queue` still mirrors only the scanned tracks.
 
 **Queue vs. mpv playlist.** `Player::queue` is a UI mirror of what mpv has appended after the current position; `remove_from_queue`/`clear_queue` translate queue indices to mpv playlist indices via `playlist-pos + 1 + i`. `on_track_started` decides direction by comparing mpv's `path` property against the head of the queue rather than by position — going back and playing on are indistinguishable from position alone.
 
-**Playlist identity.** A playlist is a *folder that directly contains audio files*; its title is the path relative to the library root (`Artist/Album`), which is what makes `Library::find_track` a folder lookup rather than a full scan. Only `.mp3`, `.flac`, `.wav`, `.ogg`, `.oga` and `.opus`, case-insensitive; dotfiles and Windows `$RECYCLE.BIN` folders skipped. (The upload form in the web UI is separately FLAC-only, hardcoded in `static/index.html` and `static/script.js`.)
+**Folder identity.** A Folder is a *folder that directly contains audio files*; its title is the path relative to the library root (`Artist/Album`), which is what makes `Library::find_track` a folder lookup rather than a full scan. Only `.mp3`, `.flac`, `.wav`, `.ogg`, `.oga` and `.opus`, case-insensitive; dotfiles and Windows `$RECYCLE.BIN` folders skipped. (The upload form in the web UI is separately FLAC-only, hardcoded in `static/index.html` and `static/script.js`.)
 
-**Format and bitrate.** `read_track` takes the format from lofty's `file_type()` (the contents, not the extension, so `.ogg`/`.oga` show their real codec) and records a bitrate only for lossy formats. A playlist row shows every format it contains and an average bitrate only when all its tracks are lossy with a known bitrate.
+**Format and bitrate.** `read_track` takes the format from lofty's `file_type()` (the contents, not the extension, so `.ogg`/`.oga` show their real codec) and records a bitrate only for lossy formats. A source row shows every format it contains and an average bitrate only when all its tracks are lossy with a known bitrate.
 
 **Cover art.** The scan records only `has_cover_art` and a `cover_source` path — never the image bytes, which would be gigabytes for a large library. `read_cover_art` re-reads the file when a cover is actually served.
 
@@ -61,7 +61,7 @@ The player never blocks the lock on disk I/O. Anything that reads files while se
 
 ## Frontend
 
-`src/miconau/static/` — vanilla JS, no build step, served directly from the source tree with caching disabled. State arrives over SSE at `/api/notifications` (`playerState`, `libraryUpdated`, `queueUpdated`); everything else is fetch against `/api`. `libraryUpdated` triggers a full playlist reload, so `updatePlaylistIndex` re-points already-expanded rows instead of collapsing them.
+`src/miconau/static/` — vanilla JS, no build step, served directly from the source tree with caching disabled. State arrives over SSE at `/api/notifications` (`playerState`, `libraryUpdated`, `queueUpdated`); everything else is fetch against `/api`. `libraryUpdated` triggers a full source reload, so `updateSourceIndex` re-points already-expanded rows instead of collapsing them.
 
 ## Streams folder conventions
 

@@ -13,7 +13,7 @@ use serde::Serialize;
 
 #[derive(Serialize, Clone, Debug)]
 pub struct QueueItem {
-    pub playlist_name: String,
+    pub source_name: String,
     pub track_title: String,
     pub track_artist: Option<String>,
     pub file_path: String,
@@ -40,7 +40,7 @@ enum PlayerMode {
 #[derive(Serialize, Clone, Debug)]
 enum SourceInfo {
     Stream { stream_name: String },
-    Track { track_title: String, artist: Option<String>, playlist_name: String },
+    Track { track_title: String, artist: Option<String>, source_name: String },
 }
 #[derive(Serialize, Clone, Debug)]
 pub struct PlayerState {
@@ -113,17 +113,17 @@ impl Player {
         Ok(())
     }
 
-    pub fn play_playlist(&mut self, playlist_index: usize) {
-        // Bounds are checked up front so the reference to the playlist below
+    pub fn play_source(&mut self, source_index: usize) {
+        // Bounds are checked up front so the reference to the source below
         // does not keep the library borrowed while the error path needs
-        // `&mut self`. A missing playlist has no tracks, so the one check
-        // covers a bad playlist index as well.
-        let track_count = self.library.playlists
-            .get(playlist_index)
-            .map_or(0, |playlist| playlist.tracks.len());
+        // `&mut self`. A missing source has no tracks, so the one check
+        // covers a bad source index as well.
+        let track_count = self.library.sources
+            .get(source_index)
+            .map_or(0, |source| source.tracks.len());
 
         if track_count == 0 {
-            println!("Playlist with index {} not found. Playing error sound.", playlist_index);
+            println!("Source with index {} not found. Playing error sound.", source_index);
             self.play_error();
             self.set_state(PlayerState {
                 source_info: None,
@@ -132,28 +132,28 @@ impl Player {
             return;
         }
 
-        let playlist = self.library.playlists.get(playlist_index).unwrap();
-        let playlist_name = playlist.title.clone();
-        println!("Playing playlist {}", playlist_name);
+        let source = self.library.sources.get(source_index).unwrap();
+        let source_name = source.title.clone();
+        println!("Playing source {}", source_name);
 
-        let first_track = playlist.tracks.first().unwrap();
+        let first_track = source.tracks.first().unwrap();
         let track_title = first_track.display_title();
         let artist = first_track.artist.clone();
         let first_path = first_track.filename.to_string_lossy().to_string();
 
         // The tracks that follow, as the queue will mirror them.
-        let rest: Vec<QueueItem> = playlist.tracks
+        let rest: Vec<QueueItem> = source.tracks
             .iter()
             .skip(1)
             .map(|track| QueueItem {
-                playlist_name: playlist_name.clone(),
+                source_name: source_name.clone(),
                 track_title: track.display_title(),
                 track_artist: track.artist.clone(),
                 file_path: track.filename.to_string_lossy().to_string(),
             })
             .collect();
 
-        // mpv is handed the tracks one by one rather than the playlist folder.
+        // mpv is handed the tracks one by one rather than their folder.
         // Given a folder, mpv enumerates it itself and plays everything it
         // considers playable, which includes the file types the scan filtered
         // out and leaves mpv's playlist out of step with `queue`.
@@ -188,30 +188,30 @@ impl Player {
             source_info: Some(SourceInfo::Track {
                 track_title,
                 artist,
-                playlist_name,
+                source_name,
             }),
             mode: PlayerMode::Playing,
         });
     }
 
-    pub fn play_playlist_track(
+    pub fn play_source_track(
         &mut self,
-        playlist_index: usize,
+        source_index: usize,
         track_index: usize,
     ) {
-        // Bounds are checked up front so the reference to the playlist below
+        // Bounds are checked up front so the reference to the source below
         // does not keep the library borrowed while the error path needs
-        // `&mut self`. A missing playlist has no tracks, so the one check
-        // covers a bad playlist index as well.
-        let track_count = self.library.playlists
-            .get(playlist_index)
-            .map_or(0, |playlist| playlist.tracks.len());
+        // `&mut self`. A missing source has no tracks, so the one check
+        // covers a bad source index as well.
+        let track_count = self.library.sources
+            .get(source_index)
+            .map_or(0, |source| source.tracks.len());
 
         if track_index < track_count {
-            let playlist = self.library.playlists
-                .get(playlist_index).unwrap();
-            let playlist_name = playlist.title.clone();
-            let track = playlist.tracks
+            let source = self.library.sources
+                .get(source_index).unwrap();
+            let source_name = source.title.clone();
+            let track = source.tracks
                 .get(track_index).unwrap();
             let track_path = &track.filename;
             let track_title = track.title.clone().unwrap_or_else(|| {
@@ -237,7 +237,7 @@ impl Player {
             self.mpv_controller.set_property("pause", false)
                 .expect("Error setting pause property to false");
 
-            // Clear queue since we replaced the playlist with a single track
+            // Clear queue since we replaced mpv's playlist with a single track
             self.queue.clear();
             self.notify_queue_updated();
 
@@ -245,14 +245,14 @@ impl Player {
                 source_info: Some(SourceInfo::Track {
                     track_title,
                     artist,
-                    playlist_name,
+                    source_name,
                 }),
                 mode: PlayerMode::Playing,
             });
         } else {
             println!(
-                "Track {} of playlist {} not found. Playing error sound.",
-                track_index, playlist_index,
+                "Track {} of source {} not found. Playing error sound.",
+                track_index, source_index,
             );
             self.play_error();
             self.set_state(PlayerState {
@@ -281,7 +281,7 @@ impl Player {
             self.mpv_controller.set_property("pause", false)
                 .expect("Error setting pause property to false");
 
-            // Clear queue since we replaced the playlist with a stream
+            // Clear queue since we replaced mpv's playlist with a stream
             self.queue.clear();
             self.notify_queue_updated();
 
@@ -317,7 +317,7 @@ impl Player {
             }
         ).unwrap();
 
-        // Clear queue since we replaced the playlist
+        // Clear queue since we replaced mpv's playlist
         self.queue.clear();
         self.notify_queue_updated();
     }
@@ -347,17 +347,17 @@ impl Player {
         // Going back puts the track we are leaving at the front of the queue:
         // it is the next thing that will play again.
         let current_track = match &self.state.source_info {
-            Some(SourceInfo::Track { track_title, artist, playlist_name }) => Some((
+            Some(SourceInfo::Track { track_title, artist, source_name }) => Some((
                 track_title.clone(),
                 artist.clone(),
-                playlist_name.clone(),
+                source_name.clone(),
             )),
             _ => None,
         };
-        if let Some((track_title, track_artist, playlist_name)) = current_track {
+        if let Some((track_title, track_artist, source_name)) = current_track {
             if let Ok(file_path) = self.mpv_controller.get_property::<String>("path") {
                 self.queue.insert(0, QueueItem {
-                    playlist_name,
+                    source_name,
                     track_title,
                     track_artist,
                     file_path,
@@ -383,11 +383,11 @@ impl Player {
     /// Returns None for anything the library doesn't know, such as a stream or
     /// the error sound.
     fn source_info_for_file(&self, file_path: &str) -> Option<SourceInfo> {
-        let (playlist, track) = self.library.find_track(Path::new(file_path))?;
+        let (source, track) = self.library.find_track(Path::new(file_path))?;
         Some(SourceInfo::Track {
             track_title: track.display_title(),
             artist: track.artist.clone(),
-            playlist_name: playlist.title.clone(),
+            source_name: source.title.clone(),
         })
     }
 
@@ -403,15 +403,15 @@ impl Player {
         });
     }
 
-    pub fn add_to_queue(&mut self, playlist_index: usize, track_index: usize) -> Result<(), String> {
-        if playlist_index >= self.library.playlists.len() {
-            return Err("Playlist not found".to_string());
+    pub fn add_to_queue(&mut self, source_index: usize, track_index: usize) -> Result<(), String> {
+        if source_index >= self.library.sources.len() {
+            return Err("Source not found".to_string());
         }
-        let playlist = &self.library.playlists[playlist_index];
-        if track_index >= playlist.tracks.len() {
+        let source = &self.library.sources[source_index];
+        if track_index >= source.tracks.len() {
             return Err("Track not found".to_string());
         }
-        let track = &playlist.tracks[track_index];
+        let track = &source.tracks[track_index];
         let track_title = track.title.clone().unwrap_or_else(|| {
             track.filename
                 .file_stem()
@@ -431,7 +431,7 @@ impl Player {
 
         // Add to our queue for UI display
         self.queue.push(QueueItem {
-            playlist_name: playlist.title.clone(),
+            source_name: source.title.clone(),
             track_title,
             track_artist,
             file_path,
@@ -446,7 +446,7 @@ impl Player {
         }
         
         // Get current playlist position to calculate the correct mpv playlist index
-        // Queue items are appended after the current playlist, so we need to offset
+        // Queue items are appended after the current playlist position, so we need to offset
         let current_pos: usize = self.mpv_controller
             .get_property("playlist-pos")
             .unwrap_or(0);
@@ -512,13 +512,13 @@ impl Player {
             .map_or(false, |item| item.file_path == current_file);
         if plays_head_of_queue {
             let item = self.queue.remove(0);
-            println!("Playing queued track: {} - {}", item.playlist_name, item.track_title);
+            println!("Playing queued track: {} - {}", item.source_name, item.track_title);
 
             self.set_state(PlayerState {
                 source_info: Some(SourceInfo::Track {
                     track_title: item.track_title,
                     artist: item.track_artist,
-                    playlist_name: item.playlist_name,
+                    source_name: item.source_name,
                 }),
                 mode: PlayerMode::Playing,
             });
@@ -527,7 +527,7 @@ impl Player {
             return;
         }
 
-        // Anything else - going back, or the first track of a playlist - keeps
+        // Anything else - going back, or the first track of a source - keeps
         // the queue and takes what to display from the library.
         if let Some(source_info) = self.source_info_for_file(&current_file) {
             self.set_state(PlayerState {
@@ -537,7 +537,7 @@ impl Player {
         }
     }
 
-    /// Called when mpv goes idle: the playlist has played out, a stream has
+    /// Called when mpv goes idle: its playlist has played out, a stream has
     /// dropped, or playback was stopped. mpv is asked whether it is still idle
     /// rather than taking the event's word for it - a key pressed right after
     /// stop loads a file before the listener gets to the stop's idle event,
@@ -657,12 +657,12 @@ mod tests {
     }
 
     #[test]
-    fn player_state_serializes_correctly_for_playlist() {
+    fn player_state_serializes_correctly_for_source() {
         let state = PlayerState {
             source_info: Some(SourceInfo::Track {
                 track_title: "My Song".to_string(),
                 artist: Some("The Artist".to_string()),
-                playlist_name: "My Playlist".to_string(),
+                source_name: "My Folder".to_string(),
             }),
             mode: PlayerMode::Playing,
         };
@@ -670,16 +670,16 @@ mod tests {
         assert!(json.contains("\"Track\""));
         assert!(json.contains("\"track_title\":\"My Song\""));
         assert!(json.contains("\"artist\":\"The Artist\""));
-        assert!(json.contains("\"playlist_name\":\"My Playlist\""));
+        assert!(json.contains("\"source_name\":\"My Folder\""));
     }
 
     #[test]
-    fn player_state_serializes_correctly_for_playlist_without_artist() {
+    fn player_state_serializes_correctly_for_source_without_artist() {
         let state = PlayerState {
             source_info: Some(SourceInfo::Track {
                 track_title: "Unknown Track".to_string(),
                 artist: None,
-                playlist_name: "Untitled".to_string(),
+                source_name: "Untitled".to_string(),
             }),
             mode: PlayerMode::Paused,
         };
@@ -694,7 +694,7 @@ mod tests {
             source_info: Some(SourceInfo::Track {
                 track_title: "Queued Song".to_string(),
                 artist: Some("Queue Artist".to_string()),
-                playlist_name: "Source Playlist".to_string(),
+                source_name: "Source Folder".to_string(),
             }),
             mode: PlayerMode::Playing,
         };
@@ -725,7 +725,7 @@ mod tests {
         let event = AppEvent::QueueUpdated {
             queue: vec![
                 QueueItem {
-                    playlist_name: "Test Playlist".to_string(),
+                    source_name: "Test Folder".to_string(),
                     track_title: "Test Track".to_string(),
                     track_artist: Some("Test Artist".to_string()),
                     file_path: "/path/to/file.flac".to_string(),
@@ -741,13 +741,13 @@ mod tests {
     #[test]
     fn queue_item_serializes_correctly() {
         let item = QueueItem {
-            playlist_name: "Album".to_string(),
+            source_name: "Album".to_string(),
             track_title: "Song".to_string(),
             track_artist: None,
             file_path: "/music/song.flac".to_string(),
         };
         let json = serde_json::to_string(&item).unwrap();
-        assert!(json.contains("\"playlist_name\":\"Album\""));
+        assert!(json.contains("\"source_name\":\"Album\""));
         assert!(json.contains("\"track_title\":\"Song\""));
         assert!(json.contains("\"track_artist\":null"));
         assert!(json.contains("\"file_path\":\"/music/song.flac\""));

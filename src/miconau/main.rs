@@ -24,12 +24,12 @@ pub enum MainThreadEvent {
     MIDIEvent(u8),
 }
 
-/// How often the web UI is told about newly found playlists while a scan is
+/// How often the web UI is told about newly found sources while a scan is
 /// running. Each notification makes it reload the whole library, so they are
-/// coalesced rather than sent per playlist.
+/// coalesced rather than sent per source.
 const SCAN_NOTIFY_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Scans the library in the background, adding each playlist to the player as
+/// Scans the library in the background, adding each source to the player as
 /// soon as it is found. Everything scanned so far is immediately playable, both
 /// by MIDI key and from the web UI, while the rest is still being read.
 ///
@@ -43,27 +43,27 @@ fn spawn_library_scan(
     thread::spawn(move || {
         // Timed from here rather than from inside the scan, so the reported
         // total is everything the library needs to be ready: the streams file,
-        // the folder walk and sorting the playlists into place.
+        // the folder walk and sorting the sources into place.
         let started = Instant::now();
 
         // Streams first. They are cheap to read and occupy the white keys
-        // below the playlists, so loading them up front keeps every playlist
-        // key from shifting once the first playlist arrives.
+        // below the sources, so loading them up front keeps every source
+        // key from shifting once the first source arrives.
         if let Some(streams_folder) = &streams_folder {
             let streams = library::read_streams(streams_folder);
             let mut player = player.blocking_lock();
             player.library.streams = streams;
             player.notify_library_updated();
         } else {
-            println!("No streams folder given, playing albums only.");
+            println!("No streams folder given, playing the library only.");
         }
 
         let mut last_notification = Instant::now();
-        library::scan_playlists(&library_folder, &mut |playlist| {
+        library::scan_sources(&library_folder, &mut |source| {
             // The lock is only held for the insert, never for the file reads,
             // so playback and the web server stay responsive throughout.
             let mut player = player.blocking_lock();
-            player.library.insert_playlist(playlist);
+            player.library.insert_source(source);
             if last_notification.elapsed() >= SCAN_NOTIFY_INTERVAL {
                 last_notification = Instant::now();
                 player.notify_library_updated();
@@ -71,12 +71,12 @@ fn spawn_library_scan(
         });
 
         let player = player.blocking_lock();
-        player.library.log_playlists();
+        player.library.log_sources();
         player.notify_library_updated();
         println!(
-            "Library is ready after {}: {} playlists, {} streams.",
+            "Library is ready after {}: {} sources, {} streams.",
             format_duration(started.elapsed()),
-            player.library.playlists.len(),
+            player.library.sources.len(),
             player.library.streams.len(),
         );
     });

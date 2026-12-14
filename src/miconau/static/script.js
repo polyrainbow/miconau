@@ -23,56 +23,56 @@ let filterTimeout;
 
 /// Reloads the list a moment after the last keystroke, so typing a word does
 /// not fire a request per letter.
-function filterPlaylists() {
+function filterSources() {
   clearTimeout(filterTimeout);
-  filterTimeout = setTimeout(loadPlaylists, 200);
+  filterTimeout = setTimeout(loadSources, 200);
 }
 
-/// The rows currently on screen, by playlist name. Reusing them instead of
-/// rebuilding the list keeps expanded playlists open, their tracks loaded and
+/// The rows currently on screen, by source name. Reusing them instead of
+/// rebuilding the list keeps expanded sources open, their tracks loaded and
 /// their covers displayed while a scan keeps filling the library.
-const playlistRows = new Map();
+const sourceRows = new Map();
 
-/// Builds the row for a playlist. The row keeps its playlist index in
-/// `row.playlistIndex` and every handler reads it from there, because a scan
-/// inserts playlists in sorted order and so shifts the indices of the rows
+/// Builds the row for a source. The row keeps its source index in
+/// `row.sourceIndex` and every handler reads it from there, because a scan
+/// inserts sources in sorted order and so shifts the indices of the rows
 /// already on screen.
-function createPlaylistRow(playlist) {
-  // Wrapper div for the playlist row
-  const playlistWrapper = document.createElement('div');
-  playlistWrapper.className = 'playlist';
-  playlistWrapper.playlistIndex = playlist.index;
+function createSourceRow(source) {
+  // Wrapper div for the source row
+  const sourceWrapper = document.createElement('div');
+  sourceWrapper.className = 'source';
+  sourceWrapper.sourceIndex = source.index;
 
   // Details element for expandable tracks
   const details = document.createElement('details');
-  details.className = 'playlist-details';
+  details.className = 'source-details';
 
   const summary = document.createElement('summary');
-  summary.className = 'playlist-summary';
+  summary.className = 'source-summary';
 
-  if (playlist.has_cover) {
+  if (source.has_cover) {
     const coverImg = document.createElement('img');
-    coverImg.src = `/api/playlist/${playlist.index}/cover`;
+    coverImg.src = `/api/source/${source.index}/cover`;
     coverImg.alt = '';
-    coverImg.className = 'playlist-cover';
+    coverImg.className = 'source-cover';
     coverImg.loading = 'lazy';
     summary.appendChild(coverImg);
   }
 
   const titleSpan = document.createElement('span');
-  titleSpan.textContent = playlist.name;
-  titleSpan.className = 'playlist-title';
+  titleSpan.textContent = source.name;
+  titleSpan.className = 'source-title';
 
   summary.appendChild(titleSpan);
-  summary.insertAdjacentHTML('beforeend', audioFormatHtml(playlist.format, playlist.bitrate_kbps));
+  summary.insertAdjacentHTML('beforeend', audioFormatHtml(source.format, source.bitrate_kbps));
   details.appendChild(summary);
 
   // Inner play button (visible when expanded, outside summary for accessibility)
   const innerPlayBtn = document.createElement('button');
   innerPlayBtn.textContent = '▶ Play';
-  innerPlayBtn.className = 'playlist-play-button-inner';
+  innerPlayBtn.className = 'source-play-button-inner';
   innerPlayBtn.addEventListener('click', () => {
-    playPlaylist(playlistWrapper.playlistIndex);
+    playSource(sourceWrapper.sourceIndex);
   });
   details.appendChild(innerPlayBtn);
 
@@ -82,26 +82,26 @@ function createPlaylistRow(playlist) {
   details.appendChild(trackList);
 
   // The track buttons only carry their track index, so the row survives a
-  // shifting playlist index without having to be re-rendered.
+  // shifting source index without having to be re-rendered.
   trackList.addEventListener('click', (event) => {
     const button = event.target.closest('button');
     if (!button || !button.dataset.trackIndex) return;
     const trackIndex = Number(button.dataset.trackIndex);
     if (button.classList.contains('track-play-button')) {
-      playPlaylistTrack(playlistWrapper.playlistIndex, trackIndex);
+      playSourceTrack(sourceWrapper.sourceIndex, trackIndex);
     } else if (button.classList.contains('track-download-button')) {
-      downloadTrack(playlistWrapper.playlistIndex, trackIndex);
+      downloadTrack(sourceWrapper.sourceIndex, trackIndex);
     } else {
-      addToQueue(playlistWrapper.playlistIndex, trackIndex);
+      addToQueue(sourceWrapper.sourceIndex, trackIndex);
     }
   });
 
   // Play button outside details/summary for accessibility
   const playBtn = document.createElement('button');
   playBtn.textContent = '▶';
-  playBtn.className = 'playlist-play-button';
+  playBtn.className = 'source-play-button';
   playBtn.addEventListener('click', () => {
-    playPlaylist(playlistWrapper.playlistIndex);
+    playSource(sourceWrapper.sourceIndex);
   });
 
   // Lazy load tracks when opening
@@ -109,7 +109,7 @@ function createPlaylistRow(playlist) {
     if (details.open && !details.dataset.loaded) {
       try {
         const trackResponse = await fetch(
-          `/api/playlist/${playlistWrapper.playlistIndex}/tracks`,
+          `/api/source/${sourceWrapper.sourceIndex}/tracks`,
         );
         if (!trackResponse.ok) throw new Error('Failed to load tracks');
         const tracks = await trackResponse.json();
@@ -140,66 +140,66 @@ function createPlaylistRow(playlist) {
     }
   });
 
-  playlistWrapper.appendChild(details);
-  playlistWrapper.appendChild(playBtn);
-  return playlistWrapper;
+  sourceWrapper.appendChild(details);
+  sourceWrapper.appendChild(playBtn);
+  return sourceWrapper;
 }
 
-/// Points an existing row at the index the playlist now has. Only a cover that
+/// Points an existing row at the index the source now has. Only a cover that
 /// has not been fetched yet needs a new URL; one that is already on screen
 /// shows the right image no matter which index it was loaded from.
-function updatePlaylistIndex(row, index) {
-  if (row.playlistIndex === index) return;
-  row.playlistIndex = index;
+function updateSourceIndex(row, index) {
+  if (row.sourceIndex === index) return;
+  row.sourceIndex = index;
 
-  const coverImg = row.querySelector('.playlist-cover');
+  const coverImg = row.querySelector('.source-cover');
   if (coverImg && !coverImg.complete) {
-    coverImg.src = `/api/playlist/${index}/cover`;
+    coverImg.src = `/api/source/${index}/cover`;
   }
 }
 
-async function loadPlaylists() {
+async function loadSources() {
   try {
-    const filter = document.getElementById('playlistFilter').value.trim();
-    const response = await fetch(`/api/playlists?filter=${encodeURIComponent(filter)}`);
-    const playlists = await response.json();
-    const playlistsContainer = document.getElementById('playlists');
-    document.getElementById('playlistsEmpty').style.display =
-      playlists.length === 0 && filter ? 'block' : 'none';
+    const filter = document.getElementById('sourceFilter').value.trim();
+    const response = await fetch(`/api/sources?filter=${encodeURIComponent(filter)}`);
+    const sources = await response.json();
+    const sourcesContainer = document.getElementById('sources');
+    document.getElementById('sourcesEmpty').style.display =
+      sources.length === 0 && filter ? 'block' : 'none';
 
     // Move the rows that are already there into their new position instead of
     // recreating them, and only build the ones that are new.
     let previousRow = null;
-    for (const playlist of playlists) {
-      let row = playlistRows.get(playlist.name);
+    for (const source of sources) {
+      let row = sourceRows.get(source.name);
       if (row) {
-        updatePlaylistIndex(row, playlist.index);
+        updateSourceIndex(row, source.index);
       } else {
-        row = createPlaylistRow(playlist);
-        playlistRows.set(playlist.name, row);
+        row = createSourceRow(source);
+        sourceRows.set(source.name, row);
       }
 
-      const expectedNext = previousRow ? previousRow.nextSibling : playlistsContainer.firstChild;
+      const expectedNext = previousRow ? previousRow.nextSibling : sourcesContainer.firstChild;
       if (row !== expectedNext) {
-        playlistsContainer.insertBefore(row, expectedNext);
+        sourcesContainer.insertBefore(row, expectedNext);
       }
       previousRow = row;
     }
 
     // Drop what the filter or a rescan removed.
-    const names = new Set(playlists.map(playlist => playlist.name));
-    for (const [name, row] of playlistRows) {
+    const names = new Set(sources.map(source => source.name));
+    for (const [name, row] of sourceRows) {
       if (!names.has(name)) {
         row.remove();
-        playlistRows.delete(name);
+        sourceRows.delete(name);
       }
     }
   } catch (error) {
-    console.error('Error loading playlists:', error);
+    console.error('Error loading sources:', error);
   }
 }
 
-/// The format of a track or playlist with, for lossy formats, the bitrate
+/// The format of a track or source with, for lossy formats, the bitrate
 /// below it. The server only sends a bitrate for lossy formats.
 function audioFormatHtml(format, bitrateKbps) {
   if (!format) return '';
@@ -222,13 +222,13 @@ async function playStream(index) {
   await fetch(`/api/play/stream/${index}`, { method: 'POST' });
 }
 
-async function playPlaylist(index) {
-  await fetch(`/api/play/playlist/${index}`, { method: 'POST' });
+async function playSource(index) {
+  await fetch(`/api/play/source/${index}`, { method: 'POST' });
 }
 
-async function playPlaylistTrack(playlistIndex, trackIndex) {
+async function playSourceTrack(sourceIndex, trackIndex) {
   await fetch(
-    `/api/play/playlist/${playlistIndex}/${trackIndex}`,
+    `/api/play/source/${sourceIndex}/${trackIndex}`,
     { method: 'POST' },
   );
 }
@@ -277,7 +277,7 @@ function renderQueue(queue) {
         <div class="queue-item-info">
           <span class="queue-item-title">${escapeHtml(item.track_title)}</span>
           ${item.track_artist ? `<span class="queue-item-artist">${escapeHtml(item.track_artist)}</span>` : ''}
-          <span class="queue-item-playlist">${escapeHtml(item.playlist_name)}</span>
+          <span class="queue-item-source">${escapeHtml(item.source_name)}</span>
         </div>
         <button class="queue-remove-button" onclick="removeFromQueue(${index})">Remove</button>
       </li>
@@ -285,12 +285,12 @@ function renderQueue(queue) {
   }
 }
 
-async function addToQueue(playlistIndex, trackIndex) {
+async function addToQueue(sourceIndex, trackIndex) {
   try {
     const response = await fetch('/api/queue/add', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ playlist_index: playlistIndex, track_index: trackIndex }),
+      body: JSON.stringify({ source_index: sourceIndex, track_index: trackIndex }),
     });
     if (!response.ok) {
       const error = await response.text();
@@ -303,10 +303,10 @@ async function addToQueue(playlistIndex, trackIndex) {
 
 // A plain download link, so the browser streams the file to disk and takes
 // the filename from the server's Content-Disposition. Built on click because
-// the playlist index can shift while the library is still loading.
-function downloadTrack(playlistIndex, trackIndex) {
+// the source index can shift while the library is still loading.
+function downloadTrack(sourceIndex, trackIndex) {
   const link = document.createElement('a');
-  link.href = `/api/playlist/${playlistIndex}/track/${trackIndex}/download`;
+  link.href = `/api/source/${sourceIndex}/track/${trackIndex}/download`;
   link.download = '';
   link.click();
 }
@@ -331,16 +331,16 @@ async function clearQueue() {
   }
 }
 
-async function uploadPlaylist() {
-  const playlistName = document.getElementById('playlistName').value.trim();
+async function uploadFolder() {
+  const folderName = document.getElementById('folderName').value.trim();
   const fileInput = document.getElementById('flacFiles');
   const files = fileInput.files;
   const statusDiv = document.getElementById('uploadStatus');
   const uploadButton = document.querySelector('.upload-button');
 
   // Validation
-  if (!playlistName) {
-    statusDiv.textContent = 'Please enter a playlist name';
+  if (!folderName) {
+    statusDiv.textContent = 'Please enter a folder name';
     statusDiv.className = 'error';
     return;
   }
@@ -365,14 +365,14 @@ async function uploadPlaylist() {
     statusDiv.textContent = 'Uploading...';
     statusDiv.className = 'info';
 
-    // Create FormData with files and playlist name
+    // Create FormData with files and folder name
     const formData = new FormData();
-    formData.append('playlistName', playlistName);
+    formData.append('folderName', folderName);
     for (let i = 0; i < files.length; i++) {
       formData.append(`file-${i}`, files[i], files[i].name);
     }
 
-    const response = await fetch('/api/upload-playlist', {
+    const response = await fetch('/api/upload-folder', {
       method: 'POST',
       body: formData,
     });
@@ -382,14 +382,14 @@ async function uploadPlaylist() {
       throw new Error(error || `Upload failed with status ${response.status}`);
     }
 
-    statusDiv.textContent = 'Playlist uploaded successfully!';
+    statusDiv.textContent = 'Folder uploaded successfully!';
     statusDiv.className = 'success';
 
     // Clear the form
-    document.getElementById('playlistName').value = '';
+    document.getElementById('folderName').value = '';
     fileInput.value = '';
 
-    // Clear status after a delay (playlists will be reloaded via SSE)
+    // Clear status after a delay (the library is reloaded via SSE)
     setTimeout(() => {
       statusDiv.textContent = '';
     }, 1500);
@@ -422,9 +422,9 @@ function renderState(state) {
           if (info.artist) {
             statusText += ` - ${escapeHtml(info.artist)}`;
           }
-          statusText += ` (${escapeHtml(info.playlist_name)})`;
+          statusText += ` (${escapeHtml(info.source_name)})`;
         } else {
-          statusText += ` ${escapeHtml(info.playlist_name)}`;
+          statusText += ` ${escapeHtml(info.source_name)}`;
         }
       }
     }
@@ -447,7 +447,7 @@ function connectToEvents() {
       // Sent repeatedly while a scan fills the library, so both lists grow
       // as folders are read.
       loadStreams();
-      loadPlaylists();
+      loadSources();
     } else if (data.type === 'queueUpdated') {
       renderQueue(data.queue);
     }
@@ -457,7 +457,7 @@ function connectToEvents() {
 // Initial load
 document.addEventListener('DOMContentLoaded', () => {
   loadStreams();
-  loadPlaylists();
+  loadSources();
   loadQueue();
   connectToEvents();
   fetch('/api/state')

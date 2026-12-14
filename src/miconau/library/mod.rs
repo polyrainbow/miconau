@@ -19,7 +19,7 @@ struct ScanProgress {
     last_heartbeat: Instant,
     folders: usize,
     tracks: usize,
-    playlists: usize,
+    sources: usize,
 }
 
 impl ScanProgress {
@@ -30,7 +30,7 @@ impl ScanProgress {
             last_heartbeat: now,
             folders: 0,
             tracks: 0,
-            playlists: 0,
+            sources: 0,
         }
     }
 
@@ -97,7 +97,7 @@ pub struct Track {
     pub artist: Option<String>,
     pub title: Option<String>,
     /// Whether the file has embedded artwork. The image itself is not kept:
-    /// a few thousand albums with embedded covers add up to gigabytes, so
+    /// a few thousand folders with embedded covers add up to gigabytes, so
     /// covers are read from the file again when they are served.
     pub has_cover_art: bool,
     /// `None` for a file lofty could not read.
@@ -174,10 +174,10 @@ pub fn read_cover_art(path: &Path) -> Option<(Vec<u8>, String)> {
     }
 }
 
-/// Name of the playlist for a folder: its path relative to the library root,
+/// Name of a Folder: its path relative to the library root,
 /// so nested folders stay unique (e.g. "Artist/Album"). The library root
 /// itself falls back to its own folder name.
-fn playlist_title(dir: &Path, root: &Path) -> String {
+fn folder_title(dir: &Path, root: &Path) -> String {
     let relative = dir.strip_prefix(root).unwrap_or(dir);
     if relative.as_os_str().is_empty() {
         root.file_name()
@@ -189,12 +189,12 @@ fn playlist_title(dir: &Path, root: &Path) -> String {
 }
 
 /// Walks `dir` and all of its subfolders, handing every folder that directly
-/// contains audio files to `on_playlist` as a playlist.
+/// contains audio files to `on_source` as a Folder.
 fn scan_folder(
     dir: &Path,
     root: &Path,
     allowed_extensions: &[&str],
-    on_playlist: &mut dyn FnMut(Playlist),
+    on_source: &mut dyn FnMut(LibrarySource),
     progress: &mut ScanProgress,
 ) {
     progress.folders += 1;
@@ -245,45 +245,45 @@ fn scan_folder(
     if !tracks.is_empty() {
         tracks.sort_by_key(|a| a.filename.clone());
 
-        // The first track's artwork represents the playlist. Only the path is
+        // The first track's artwork represents the folder. Only the path is
         // kept; the image is read when it is served.
         let cover_source = tracks
             .first()
             .filter(|track| track.has_cover_art)
             .map(|track| track.filename.clone());
 
-        let album = Playlist {
-            title: playlist_title(dir, root),
+        let folder = LibrarySource {
+            title: folder_title(dir, root),
             tracks,
             cover_source,
         };
 
-        println!("Playlist found: {} ({} tracks)", album.title, album.tracks.len());
-        progress.playlists += 1;
-        on_playlist(album);
+        println!("Folder found: {} ({} tracks)", folder.title, folder.tracks.len());
+        progress.sources += 1;
+        on_source(folder);
     }
 
     subfolders.sort();
     for subfolder in subfolders {
-        scan_folder(&subfolder, root, allowed_extensions, on_playlist, progress);
+        scan_folder(&subfolder, root, allowed_extensions, on_source, progress);
     }
 }
 
-/// Walks the library folder, handing every playlist to `on_playlist` the
+/// Walks the library folder, handing every source to `on_source` the
 /// moment it is found. Lets callers fill a library progressively instead of
 /// waiting for the whole (potentially very slow) scan to finish.
-pub fn scan_playlists(library_folder: &str, on_playlist: &mut dyn FnMut(Playlist)) {
+pub fn scan_sources(library_folder: &str, on_source: &mut dyn FnMut(LibrarySource)) {
     let allowed_extensions = vec!["mp3", "flac", "wav", "ogg", "oga", "opus"];
     let root = PathBuf::from(library_folder);
 
     println!("Scanning library at {}...", library_folder);
     let mut progress = ScanProgress::new();
-    scan_folder(&root, &root, &allowed_extensions, on_playlist, &mut progress);
+    scan_folder(&root, &root, &allowed_extensions, on_source, &mut progress);
 
     println!(
-        "Scan finished in {}: {} playlists, {} tracks in {} folders.",
+        "Scan finished in {}: {} sources, {} tracks in {} folders.",
         format_duration(progress.started.elapsed()),
-        progress.playlists,
+        progress.sources,
         progress.tracks,
         progress.folders,
     );
@@ -295,7 +295,7 @@ pub fn scan_playlists(library_folder: &str, on_playlist: &mut dyn FnMut(Playlist
 /// disk, so they are configured wherever the user keeps their config.
 ///
 /// Cheap compared to the folder scan, so it can be loaded up front. Streams
-/// occupy the lowest white keys, so loading them first keeps the playlist keys
+/// occupy the lowest white keys, so loading them first keeps the source keys
 /// from shifting once the scan starts.
 pub fn read_streams(streams_folder: &str) -> Vec<Stream> {
     let mut streams: Vec<Stream> = Vec::new();
@@ -363,24 +363,25 @@ pub fn read_streams(streams_folder: &str) -> Vec<Stream> {
     streams
 }
 
-/// Sort key for playlists. Also used to keep the list ordered while a
+/// Sort key for sources. Also used to keep the list ordered while a
 /// background scan is still filling it.
-fn playlist_sort_key(title: &str) -> String {
+fn source_sort_key(title: &str) -> String {
     title.to_lowercase()
 }
 
-pub struct Playlist {
+/// A Source that comes from the library rather than from the streams file.
+pub struct LibrarySource {
     pub title: String,
     pub tracks: Vec<Track>,
-    /// The audio file whose embedded cover represents this playlist, if any.
+    /// The audio file whose embedded cover represents this source, if any.
     /// Holding the path instead of the image keeps a large library's covers
     /// out of memory.
     pub cover_source: Option<PathBuf>,
 }
 
-impl Playlist {
-    /// Whether this playlist should be shown for `filter`. Every word of the
-    /// filter has to turn up somewhere in the playlist - its own title, or the
+impl LibrarySource {
+    /// Whether this source should be shown for `filter`. Every word of the
+    /// filter has to turn up somewhere in the source - its own title, or the
     /// title or artist of one of its tracks - but they may turn up in
     /// different places, so "beatles revolver" finds the album even though
     /// neither word alone identifies it. An empty filter matches everything.
@@ -406,7 +407,7 @@ impl Playlist {
             .all(|word| fields.iter().any(|field| field.contains(word)))
     }
 
-    /// The formats of this playlist's tracks in order of first appearance,
+    /// The formats of this source's tracks in order of first appearance,
     /// e.g. `["FLAC"]`, or `["MP3", "FLAC"]` for a mixed folder.
     pub fn format_labels(&self) -> Vec<&'static str> {
         let mut labels: Vec<&'static str> = Vec::new();
@@ -420,7 +421,7 @@ impl Playlist {
 
     /// The average bitrate in kbit/s, if every track is lossy. A VBR album
     /// has a different bitrate on every track, so one number for the whole
-    /// playlist has to be an average.
+    /// source has to be an average.
     pub fn average_bitrate_kbps(&self) -> Option<u32> {
         let bitrates: Option<Vec<u32>> = self
             .tracks
@@ -441,7 +442,9 @@ pub struct Stream {
 
 pub struct Library {
     pub folder: String,
-    pub playlists: Vec<Playlist>,
+    /// The Folders, sorted by title. Streams are Sources too, but they come
+    /// from outside the library and are kept apart in `streams`.
+    pub sources: Vec<LibrarySource>,
     pub streams: Vec<Stream>,
 }
 
@@ -450,43 +453,43 @@ impl Library {
     pub fn empty(library_folder: String) -> Library {
         Library {
             folder: library_folder,
-            playlists: Vec::new(),
+            sources: Vec::new(),
             streams: Vec::new(),
         }
     }
 
-    /// Inserts a playlist at its sorted position, so the library stays ordered
+    /// Inserts a source at its sorted position, so the library stays ordered
     /// even while a background scan is still adding to it.
-    pub fn insert_playlist(&mut self, playlist: Playlist) {
-        let key = playlist_sort_key(&playlist.title);
+    pub fn insert_source(&mut self, source: LibrarySource) {
+        let key = source_sort_key(&source.title);
         let position = self
-            .playlists
-            .partition_point(|existing| playlist_sort_key(&existing.title) <= key);
-        self.playlists.insert(position, playlist);
+            .sources
+            .partition_point(|existing| source_sort_key(&existing.title) <= key);
+        self.sources.insert(position, source);
     }
 
-    /// Finds the playlist and track a file belongs to. Tracks are grouped by
-    /// the folder they live in, so the file's own path says which playlist to
+    /// Finds the source and track a file belongs to. Tracks are grouped by
+    /// the folder they live in, so the file's own path says which source to
     /// look in and no scan of the whole library is needed.
-    pub fn find_track(&self, file_path: &Path) -> Option<(&Playlist, &Track)> {
+    pub fn find_track(&self, file_path: &Path) -> Option<(&LibrarySource, &Track)> {
         let folder = file_path.parent()?;
-        let title = playlist_title(folder, Path::new(&self.folder));
-        let playlist = self.playlists.iter().find(|playlist| playlist.title == title)?;
-        let track = playlist.tracks.iter().find(|track| track.filename == file_path)?;
-        Some((playlist, track))
+        let title = folder_title(folder, Path::new(&self.folder));
+        let source = self.sources.iter().find(|source| source.title == title)?;
+        let track = source.tracks.iter().find(|track| track.filename == file_path)?;
+        Some((source, track))
     }
 
-    /// Logs the playlists with the index each one is reachable at, both on the
+    /// Logs the sources with the index each one is reachable at, both on the
     /// keyboard and in the web API.
-    pub fn log_playlists(&self) {
-        for (i, album) in self.playlists.iter().enumerate() {
-            println!("{}: {} ({} tracks)", i + 1, album.title, album.tracks.len());
+    pub fn log_sources(&self) {
+        for (i, source) in self.sources.iter().enumerate() {
+            println!("{}: {} ({} tracks)", i + 1, source.title, source.tracks.len());
         }
     }
 
     /// Scans the whole library at once. Blocks until the scan is done, so
-    /// callers that need to stay responsive should use `scan_playlists`
-    /// together with `insert_playlist` instead.
+    /// callers that need to stay responsive should use `scan_sources`
+    /// together with `insert_source` instead.
     ///
     /// Leaves `streams` empty: they come from a folder of their own that the
     /// library knows nothing about, so a caller replacing its library with a
@@ -494,13 +497,13 @@ impl Library {
     pub fn new(library_folder: String) -> Library {
         let mut library = Library::empty(library_folder.clone());
 
-        let mut playlists: Vec<Playlist> = Vec::new();
-        scan_playlists(&library_folder, &mut |playlist| playlists.push(playlist));
-        for playlist in playlists {
-            library.insert_playlist(playlist);
+        let mut sources: Vec<LibrarySource> = Vec::new();
+        scan_sources(&library_folder, &mut |source| sources.push(source));
+        for source in sources {
+            library.insert_source(source);
         }
 
-        library.log_playlists();
+        library.log_sources();
         library
     }
 }
@@ -554,11 +557,11 @@ mod tests {
             Library::new(self.path.to_str().unwrap().to_string())
         }
 
-        fn playlist_titles(&self) -> Vec<String> {
+        fn source_titles(&self) -> Vec<String> {
             self.scan()
-                .playlists
+                .sources
                 .into_iter()
-                .map(|playlist| playlist.title)
+                .map(|source| source.title)
                 .collect()
         }
 
@@ -573,27 +576,27 @@ mod tests {
         }
     }
 
-    /// Builds a playlist title from path segments, so expectations don't depend
+    /// Builds a folder title from path segments, so expectations don't depend
     /// on the platform's path separator.
     fn title(segments: &[&str]) -> String {
         segments.join(&MAIN_SEPARATOR.to_string())
     }
 
     #[test]
-    fn playlist_title_is_relative_to_the_library_root() {
+    fn folder_title_is_relative_to_the_library_root() {
         let root = PathBuf::from("/music");
 
-        assert_eq!(playlist_title(&root.join("Album"), &root), "Album");
+        assert_eq!(folder_title(&root.join("Album"), &root), "Album");
         assert_eq!(
-            playlist_title(&root.join("Artist").join("Album"), &root),
+            folder_title(&root.join("Artist").join("Album"), &root),
             title(&["Artist", "Album"])
         );
         // the library root itself falls back to its own folder name
-        assert_eq!(playlist_title(&root, &root), "music");
+        assert_eq!(folder_title(&root, &root), "music");
     }
 
     #[test]
-    fn finds_playlists_in_subdirectories() {
+    fn finds_sources_in_subdirectories() {
         let library = TempLibrary::new("subdirectories");
         library
             .file("Top Album/01.mp3", "")
@@ -602,7 +605,7 @@ mod tests {
             .file("Deep/One/Two/Three/01.flac", "");
 
         assert_eq!(
-            library.playlist_titles(),
+            library.source_titles(),
             vec![
                 title(&["Artist", "Album A"]),
                 title(&["Artist", "Album B"]),
@@ -613,12 +616,12 @@ mod tests {
     }
 
     #[test]
-    fn adds_audio_files_in_the_library_root_as_a_playlist() {
+    fn adds_audio_files_in_the_library_root_as_a_source() {
         let library = TempLibrary::new("root-tracks");
         library.file("01.mp3", "").file("Album/01.mp3", "");
 
         assert_eq!(
-            library.playlist_titles(),
+            library.source_titles(),
             vec!["Album".to_string(), library.name()]
         );
     }
@@ -634,7 +637,7 @@ mod tests {
             .file("Artist/Album/01.mp3", "");
 
         assert_eq!(
-            library.playlist_titles(),
+            library.source_titles(),
             vec![title(&["Artist", "Album"])]
         );
     }
@@ -647,10 +650,10 @@ mod tests {
             .file("Album/._02.mp3", "")
             .file(".hidden/01.mp3", "");
 
-        let playlists = library.scan().playlists;
-        assert_eq!(playlists.len(), 1);
-        assert_eq!(playlists[0].title, "Album");
-        assert_eq!(playlists[0].tracks.len(), 1);
+        let sources = library.scan().sources;
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].title, "Album");
+        assert_eq!(sources[0].tracks.len(), 1);
     }
 
     #[test]
@@ -661,7 +664,7 @@ mod tests {
             .file("$RECYCLE.BIN/Deleted Album/01.mp3", "")
             .file("Artist/$Recycle.Bin/S-1-5-21/01.mp3", "");
 
-        assert_eq!(library.playlist_titles(), vec!["Album"]);
+        assert_eq!(library.source_titles(), vec!["Album"]);
     }
 
     #[test]
@@ -677,10 +680,10 @@ mod tests {
             .file("Album/07.m4a", "")
             .file("Album/08", "");
 
-        let playlists = library.scan().playlists;
-        assert_eq!(playlists.len(), 1);
+        let sources = library.scan().sources;
+        assert_eq!(sources.len(), 1);
         assert_eq!(
-            playlists[0]
+            sources[0]
                 .tracks
                 .iter()
                 .map(|track| track.filename.file_name().unwrap().to_string_lossy().to_string())
@@ -704,9 +707,9 @@ mod tests {
             .file("Album/01.mp3", "")
             .file("Album/02.mp3", "");
 
-        let playlists = library.scan().playlists;
+        let sources = library.scan().sources;
         assert_eq!(
-            playlists[0]
+            sources[0]
                 .tracks
                 .iter()
                 .map(|track| track.filename.file_name().unwrap().to_string_lossy().to_string())
@@ -724,10 +727,10 @@ mod tests {
             .file("Other/01.mp3", "");
         let scanned = library.scan();
 
-        let (playlist, track) = scanned
+        let (source, track) = scanned
             .find_track(&library.path.join("Artist/Album/02.mp3"))
             .expect("track should be found");
-        assert_eq!(playlist.title, title(&["Artist", "Album"]));
+        assert_eq!(source.title, title(&["Artist", "Album"]));
         assert_eq!(track.display_title(), "02");
     }
 
@@ -737,10 +740,10 @@ mod tests {
         library.file("01.mp3", "").file("Album/01.mp3", "");
         let scanned = library.scan();
 
-        let (playlist, _) = scanned
+        let (source, _) = scanned
             .find_track(&library.path.join("01.mp3"))
             .expect("track should be found");
-        assert_eq!(playlist.title, library.name());
+        assert_eq!(source.title, library.name());
     }
 
     #[test]
@@ -755,13 +758,13 @@ mod tests {
     }
 
     #[test]
-    fn playlist_titles_are_unique_for_identically_named_subfolders() {
+    fn source_titles_are_unique_for_identically_named_subfolders() {
         let library = TempLibrary::new("duplicate-names");
         library
             .file("Artist A/Live/01.mp3", "")
             .file("Artist B/Live/01.mp3", "");
 
-        let titles = library.playlist_titles();
+        let titles = library.source_titles();
         assert_eq!(
             titles,
             vec![title(&["Artist A", "Live"]), title(&["Artist B", "Live"])]
@@ -808,14 +811,14 @@ mod tests {
 
         let scanned = library.scan();
         let with_cover = scanned
-            .playlists
+            .sources
             .iter()
-            .find(|playlist| playlist.title == "With Cover")
+            .find(|source| source.title == "With Cover")
             .unwrap();
         let without_cover = scanned
-            .playlists
+            .sources
             .iter()
-            .find(|playlist| playlist.title == "Without Cover")
+            .find(|source| source.title == "Without Cover")
             .unwrap();
 
         // the scan records where the cover is, not the cover itself
@@ -840,8 +843,8 @@ mod tests {
         // not a readable audio file, so nothing is known about it
         library.file("Album/02.flac", "");
 
-        let playlists = library.scan().playlists;
-        let tracks = &playlists[0].tracks;
+        let sources = library.scan().sources;
+        let tracks = &sources[0].tracks;
         assert_eq!(tracks[0].format, Some(AudioFormat::Mp3));
         assert_eq!(tracks[0].bitrate_kbps, Some(128));
         assert_eq!(tracks[1].format, None);
@@ -856,49 +859,49 @@ mod tests {
         }
     }
 
-    fn playlist_of(tracks: Vec<Track>) -> Playlist {
-        Playlist {
+    fn source_of(tracks: Vec<Track>) -> LibrarySource {
+        LibrarySource {
             tracks,
-            ..empty_playlist("Album")
+            ..empty_source("Album")
         }
     }
 
     #[test]
-    fn playlist_lists_each_format_once_in_order_of_appearance() {
-        let playlist = playlist_of(vec![
+    fn source_lists_each_format_once_in_order_of_appearance() {
+        let source = source_of(vec![
             encoded_track(AudioFormat::Mp3, Some(320)),
             encoded_track(AudioFormat::Flac, None),
             encoded_track(AudioFormat::Mp3, Some(320)),
             track("unreadable.mp3", None, None),
         ]);
-        assert_eq!(playlist.format_labels(), vec!["MP3", "FLAC"]);
-        assert!(empty_playlist("Empty").format_labels().is_empty());
+        assert_eq!(source.format_labels(), vec!["MP3", "FLAC"]);
+        assert!(empty_source("Empty").format_labels().is_empty());
     }
 
     #[test]
-    fn playlist_bitrate_is_the_average_of_its_lossy_tracks() {
-        let vbr = playlist_of(vec![
+    fn source_bitrate_is_the_average_of_its_lossy_tracks() {
+        let vbr = source_of(vec![
             encoded_track(AudioFormat::Mp3, Some(240)),
             encoded_track(AudioFormat::Mp3, Some(251)),
         ]);
         assert_eq!(vbr.average_bitrate_kbps(), Some(246));
 
         // a single lossless or unknown track makes one number meaningless
-        let mixed = playlist_of(vec![
+        let mixed = source_of(vec![
             encoded_track(AudioFormat::Mp3, Some(320)),
             encoded_track(AudioFormat::Flac, None),
         ]);
         assert_eq!(mixed.average_bitrate_kbps(), None);
-        let unknown = playlist_of(vec![
+        let unknown = source_of(vec![
             encoded_track(AudioFormat::Opus, Some(160)),
             encoded_track(AudioFormat::Opus, None),
         ]);
         assert_eq!(unknown.average_bitrate_kbps(), None);
-        assert_eq!(empty_playlist("Empty").average_bitrate_kbps(), None);
+        assert_eq!(empty_source("Empty").average_bitrate_kbps(), None);
     }
 
-    fn empty_playlist(title: &str) -> Playlist {
-        Playlist {
+    fn empty_source(title: &str) -> LibrarySource {
+        LibrarySource {
             title: title.to_string(),
             tracks: Vec::new(),
             cover_source: None,
@@ -906,17 +909,17 @@ mod tests {
     }
 
     #[test]
-    fn inserted_playlists_stay_sorted() {
+    fn inserted_sources_stay_sorted() {
         let mut library = Library::empty("/music".to_string());
         for title in ["Zebra", "apple", "Middle", "Apricot"] {
-            library.insert_playlist(empty_playlist(title));
+            library.insert_source(empty_source(title));
         }
 
         assert_eq!(
             library
-                .playlists
+                .sources
                 .iter()
-                .map(|playlist| playlist.title.clone())
+                .map(|source| source.title.clone())
                 .collect::<Vec<String>>(),
             vec!["apple", "Apricot", "Middle", "Zebra"]
         );
@@ -925,7 +928,7 @@ mod tests {
     /// The progressive scan main uses must end up with exactly the library a
     /// blocking `Library::new` would have produced.
     #[test]
-    fn scanning_progressively_yields_the_same_playlists_as_a_full_scan() {
+    fn scanning_progressively_yields_the_same_sources_as_a_full_scan() {
         let temp = TempLibrary::new("progressive");
         temp.file("Zebra/01.mp3", "")
             .file("apple/01.mp3", "")
@@ -934,19 +937,19 @@ mod tests {
 
         let folder = temp.path.to_str().unwrap().to_string();
         let mut progressive = Library::empty(folder.clone());
-        scan_playlists(&folder, &mut |playlist| {
-            progressive.insert_playlist(playlist)
+        scan_sources(&folder, &mut |source| {
+            progressive.insert_source(source)
         });
 
         assert_eq!(
             progressive
-                .playlists
+                .sources
                 .iter()
-                .map(|playlist| playlist.title.clone())
+                .map(|source| source.title.clone())
                 .collect::<Vec<String>>(),
-            temp.playlist_titles()
+            temp.source_titles()
         );
-        assert_eq!(progressive.playlists.len(), 4);
+        assert_eq!(progressive.sources.len(), 4);
     }
 
     fn track(filename: &str, title: Option<&str>, artist: Option<&str>) -> Track {
@@ -960,8 +963,8 @@ mod tests {
         }
     }
 
-    fn filter_playlist() -> Playlist {
-        Playlist {
+    fn filter_source() -> LibrarySource {
+        LibrarySource {
             title: "The Beatles/Revolver".to_string(),
             tracks: vec![
                 track("01.mp3", Some("Taxman"), Some("The Beatles")),
@@ -973,44 +976,44 @@ mod tests {
     }
 
     #[test]
-    fn filter_matches_playlist_title_song_title_and_artist() {
-        let playlist = filter_playlist();
+    fn filter_matches_source_title_song_title_and_artist() {
+        let source = filter_source();
 
-        assert!(playlist.matches_filter("revolver"));
-        assert!(playlist.matches_filter("rigby"));
-        assert!(playlist.matches_filter("beatles"));
+        assert!(source.matches_filter("revolver"));
+        assert!(source.matches_filter("rigby"));
+        assert!(source.matches_filter("beatles"));
         // untagged tracks are matched by the name they are shown under
-        assert!(playlist.matches_filter("untagged song"));
+        assert!(source.matches_filter("untagged song"));
 
-        assert!(!playlist.matches_filter("zappa"));
+        assert!(!source.matches_filter("zappa"));
     }
 
     #[test]
     fn filter_matches_case_insensitively_and_on_partial_words() {
-        let playlist = filter_playlist();
+        let source = filter_source();
 
-        assert!(playlist.matches_filter("BEATLES"));
-        assert!(playlist.matches_filter("ReVoLvEr"));
-        assert!(playlist.matches_filter("axma"));
+        assert!(source.matches_filter("BEATLES"));
+        assert!(source.matches_filter("ReVoLvEr"));
+        assert!(source.matches_filter("axma"));
     }
 
     #[test]
     fn every_filter_word_has_to_match_but_they_may_match_different_fields() {
-        let playlist = filter_playlist();
+        let source = filter_source();
 
-        // "beatles" is an artist, "revolver" the playlist title
-        assert!(playlist.matches_filter("beatles revolver"));
-        // and one word missing is enough to drop the playlist
-        assert!(!playlist.matches_filter("beatles yesterday"));
+        // "beatles" is an artist, "revolver" the source title
+        assert!(source.matches_filter("beatles revolver"));
+        // and one word missing is enough to drop the source
+        assert!(!source.matches_filter("beatles yesterday"));
     }
 
     #[test]
-    fn an_empty_filter_matches_every_playlist() {
-        let playlist = filter_playlist();
+    fn an_empty_filter_matches_every_source() {
+        let source = filter_source();
 
-        assert!(playlist.matches_filter(""));
-        assert!(playlist.matches_filter("   "));
-        assert!(empty_playlist("Anything").matches_filter(""));
+        assert!(source.matches_filter(""));
+        assert!(source.matches_filter("   "));
+        assert!(empty_source("Anything").matches_filter(""));
     }
 
     #[test]
@@ -1070,12 +1073,12 @@ mod tests {
 
         let scanned = library.scan();
         assert!(scanned.streams.is_empty());
-        // the streams file must not turn the root into a playlist either
+        // the streams file must not turn the root into a source either
         assert_eq!(
             scanned
-                .playlists
+                .sources
                 .into_iter()
-                .map(|playlist| playlist.title)
+                .map(|source| source.title)
                 .collect::<Vec<String>>(),
             vec!["Album".to_string()]
         );

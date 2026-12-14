@@ -73,12 +73,12 @@ h1 {
 .transport-button:hover {
     background-color: #45a049;
 }
-.streams, .playlists {
+.streams, .sources {
     display: flex;
     flex-direction: column;
     gap: 10px;
 }
-.stream-item, .playlist-item {
+.stream-item, .source-item {
     padding: 10px;
     border: 1px solid #ddd;
     border-radius: 5px;
@@ -107,16 +107,16 @@ h1 {
         max-width: 100%;
     }
 }
-.stream-item:hover, .playlist-item:hover {
+.stream-item:hover, .source-item:hover {
     background-color: #f5f5f5;
     color: black;
 }
-.playlist-item {
+.source-item {
     text-align: left;
     font-size: 16px;
 }
 
-.playlist-filter {
+.source-filter {
     width: 100%;
     box-sizing: border-box;
     margin-bottom: 0.8rem;
@@ -129,19 +129,19 @@ h1 {
     color: light-dark(black, white);
 }
 
-.playlist-filter::placeholder {
+.source-filter::placeholder {
     color: light-dark(#999, #666);
 }
 
-.playlists-empty {
+.sources-empty {
     display: none;
     color: light-dark(#666, #999);
     font-style: italic;
     margin: 0;
 }
 
-/* Accessible playlist styling */
-.playlist {
+/* Accessible source styling */
+.source {
     display: flex;
     align-items: stretch;
     margin-bottom: 0.5rem;
@@ -151,16 +151,16 @@ h1 {
     overflow: hidden;
 }
 
-.playlist-details {
+.source-details {
     flex-grow: 1;
     min-width: 0;
 }
 
-.playlist-details[open] {
+.source-details[open] {
     background: light-dark(#f0f8ff, #1a2a3a);
 }
 
-.playlist-summary {
+.source-summary {
     display: flex;
     align-items: center;
     cursor: pointer;
@@ -169,7 +169,7 @@ h1 {
     margin: 0;
 }
 
-.playlist-cover {
+.source-cover {
     width: 40px;
     height: 40px;
     object-fit: cover;
@@ -178,7 +178,7 @@ h1 {
     flex-shrink: 0;
 }
 
-.playlist-title {
+.source-title {
     flex-grow: 1;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -203,7 +203,7 @@ h1 {
     font-weight: 600;
 }
 
-.playlist-play-button {
+.source-play-button {
     flex-shrink: 0;
     font-size: 0.85rem;
     padding: 0 1rem;
@@ -215,13 +215,13 @@ h1 {
     align-self: stretch;
 }
 
-/* Hide outer play button when playlist is expanded */
-.playlist:has(.playlist-details[open]) .playlist-play-button {
+/* Hide outer play button when source is expanded */
+.source:has(.source-details[open]) .source-play-button {
     display: none;
 }
 
 /* Inner play button (inside details, visible when expanded) */
-.playlist-play-button-inner {
+.source-play-button-inner {
     display: none;
     font-size: large;
     padding: 0.4rem 0.8rem;
@@ -233,19 +233,19 @@ h1 {
     margin: 0.5rem 0.5rem 0 0.5rem;
 }
 
-.playlist-play-button-inner:hover {
+.source-play-button-inner:hover {
     background-color: #45a049;
 }
 
-.playlist-details[open] .playlist-play-button-inner {
+.source-details[open] .source-play-button-inner {
     display: inline-block;
 }
 
-.playlist-play-button:hover {
+.source-play-button:hover {
     background-color: #45a049;
 }
 
-.playlist-play-button:focus {
+.source-play-button:focus {
     outline: 2px solid #4CAF50;
     outline-offset: -2px;
 }
@@ -334,7 +334,7 @@ h1 {
     color: light-dark(#444, #bbb);
 }
 
-.queue-item-playlist {
+.queue-item-source {
     font-size: 0.8rem;
     color: light-dark(#666, #999);
 }

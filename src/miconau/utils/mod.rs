@@ -34,14 +34,14 @@ pub fn get_source_index(key: u8, start_octave: u8) -> Option<u8> {
 
     match index_within_octave {
         Some(index_within_octave) => {
-            let (playlist_index, overflow) = (octave * WHITE_KEYS.len() as u8
+            let (source_index, overflow) = (octave * WHITE_KEYS.len() as u8
                 + index_within_octave as u8)
                 .overflowing_sub(start_octave * WHITE_KEYS.len() as u8);
 
             if overflow {
                 None
             } else {
-                Some(playlist_index)
+                Some(source_index)
             }
         }
         None => None,
@@ -50,11 +50,11 @@ pub fn get_source_index(key: u8, start_octave: u8) -> Option<u8> {
 
 
 /// What a source index refers to. Streams occupy the white keys below the
-/// playlists, so a single index addresses both.
+/// library's sources, so a single index addresses both.
 #[derive(Debug, PartialEq)]
 pub enum Source {
     Stream(usize),
-    Playlist(usize),
+    LibrarySource(usize),
 }
 
 /// Resolves a source index against the sizes of the library.
@@ -66,12 +66,12 @@ pub enum Source {
 pub fn resolve_source(
     source_index: usize,
     n_streams: usize,
-    n_playlists: usize,
+    n_sources: usize,
 ) -> Option<Source> {
     if source_index < n_streams {
         Some(Source::Stream(source_index))
-    } else if source_index < n_streams + n_playlists {
-        Some(Source::Playlist(source_index - n_streams))
+    } else if source_index < n_streams + n_sources {
+        Some(Source::LibrarySource(source_index - n_streams))
     } else {
         None
     }
@@ -87,12 +87,12 @@ pub fn handle_midi_key_press(received: u8, start_octave: u8, player: &mut Player
                 let source = resolve_source(
                     source_index as usize,
                     player.library.streams.len(),
-                    player.library.playlists.len(),
+                    player.library.sources.len(),
                 );
                 match source {
                     Some(Source::Stream(stream_index)) => player.play_stream(stream_index),
-                    Some(Source::Playlist(playlist_index)) => {
-                        player.play_playlist(playlist_index)
+                    Some(Source::LibrarySource(source_index)) => {
+                        player.play_source(source_index)
                     }
                     None => {
                         println!("Source index out of range. Playing error sound.");
@@ -156,7 +156,7 @@ mod tests {
 
     #[test]
     fn get_source_index_works() {
-        // low key with high offset octave, album index is always 0
+        // low key with high offset octave, source index is always 0
         assert!(get_source_index(21, 10).is_none()); // A
         assert!(get_source_index(22, 10).is_none()); // Bb
         assert!(get_source_index(23, 10).is_none()); // B
@@ -202,36 +202,36 @@ mod tests {
     fn resolve_source_maps_the_low_keys_to_streams() {
         assert_eq!(resolve_source(0, 3, 10), Some(Source::Stream(0)));
         assert_eq!(resolve_source(2, 3, 10), Some(Source::Stream(2)));
-        // First key past the streams is the first playlist.
-        assert_eq!(resolve_source(3, 3, 10), Some(Source::Playlist(0)));
-        assert_eq!(resolve_source(12, 3, 10), Some(Source::Playlist(9)));
-        // One past the last playlist.
+        // First key past the streams is the first source.
+        assert_eq!(resolve_source(3, 3, 10), Some(Source::LibrarySource(0)));
+        assert_eq!(resolve_source(12, 3, 10), Some(Source::LibrarySource(9)));
+        // One past the last source.
         assert_eq!(resolve_source(13, 3, 10), None);
     }
 
     #[test]
     fn resolve_source_handles_a_library_without_streams() {
-        assert_eq!(resolve_source(0, 0, 2), Some(Source::Playlist(0)));
-        assert_eq!(resolve_source(1, 0, 2), Some(Source::Playlist(1)));
+        assert_eq!(resolve_source(0, 0, 2), Some(Source::LibrarySource(0)));
+        assert_eq!(resolve_source(1, 0, 2), Some(Source::LibrarySource(1)));
         assert_eq!(resolve_source(2, 0, 2), None);
         // An empty library resolves nothing at all.
         assert_eq!(resolve_source(0, 0, 0), None);
     }
 
-    /// Regression test: playlist indices used to be `u8`, so a library with
+    /// Regression test: source indices used to be `u8`, so a library with
     /// more than 255 sources had both the index and the counts truncated.
-    /// Index 398 wrapped to 142, which either played the wrong playlist or
+    /// Index 398 wrapped to 142, which either played the wrong source or
     /// was rejected as not found.
     #[test]
     fn resolve_source_handles_more_sources_than_fit_in_a_u8() {
-        assert_eq!(resolve_source(398, 0, 500), Some(Source::Playlist(398)));
-        assert_eq!(resolve_source(255, 0, 500), Some(Source::Playlist(255)));
-        assert_eq!(resolve_source(256, 0, 500), Some(Source::Playlist(256)));
+        assert_eq!(resolve_source(398, 0, 500), Some(Source::LibrarySource(398)));
+        assert_eq!(resolve_source(255, 0, 500), Some(Source::LibrarySource(255)));
+        assert_eq!(resolve_source(256, 0, 500), Some(Source::LibrarySource(256)));
 
-        // The same with streams below the playlists, so the subtraction is
+        // The same with streams below the sources, so the subtraction is
         // exercised past the u8 boundary too.
-        assert_eq!(resolve_source(398, 3, 500), Some(Source::Playlist(395)));
-        assert_eq!(resolve_source(300, 300, 300), Some(Source::Playlist(0)));
+        assert_eq!(resolve_source(398, 3, 500), Some(Source::LibrarySource(395)));
+        assert_eq!(resolve_source(300, 300, 300), Some(Source::LibrarySource(0)));
         assert_eq!(resolve_source(299, 300, 300), Some(Source::Stream(299)));
 
         // Out of range stays out of range instead of wrapping into it.

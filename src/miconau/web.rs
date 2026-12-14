@@ -22,11 +22,11 @@ struct StreamInfo {
 }
 
 #[derive(Serialize)]
-struct PlaylistInfo {
+struct LibrarySourceInfo {
     name: String,
     index: usize,
     has_cover: bool,
-    /// Every format in the playlist, e.g. "FLAC" or "MP3 / FLAC".
+    /// Every format in the source, e.g. "FLAC" or "MP3 / FLAC".
     format: Option<String>,
     bitrate_kbps: Option<u32>,
 }
@@ -42,7 +42,7 @@ struct TrackInfo {
 
 #[derive(Serialize)]
 struct QueueItemInfo {
-    playlist_name: String,
+    source_name: String,
     track_title: String,
     track_artist: Option<String>,
     index: usize,
@@ -123,47 +123,47 @@ async fn get_stream_logo(
 }
 
 #[derive(serde::Deserialize)]
-struct PlaylistQuery {
-    /// Text the playlist list is filtered by. Filtering happens here because
-    /// the tracks it searches are only loaded into the browser one playlist at
+struct SourceQuery {
+    /// Text the source list is filtered by. Filtering happens here because
+    /// the tracks it searches are only loaded into the browser one source at
     /// a time.
     #[serde(default)]
     filter: String,
 }
 
-async fn get_playlists(
+async fn get_sources(
     State(server_state): State<ServerState>,
-    Query(query): Query<PlaylistQuery>,
-) -> Json<Vec<PlaylistInfo>> {
+    Query(query): Query<SourceQuery>,
+) -> Json<Vec<LibrarySourceInfo>> {
     let player = server_state.player.lock().await;
     // Numbered before filtering, so an index keeps pointing at the same
-    // playlist no matter what the list is filtered by.
-    let playlists: Vec<PlaylistInfo> = player.library.playlists
+    // source no matter what the list is filtered by.
+    let sources: Vec<LibrarySourceInfo> = player.library.sources
         .iter()
         .enumerate()
-        .filter(|(_, playlist)| playlist.matches_filter(&query.filter))
-        .map(|(index, playlist)| PlaylistInfo {
-            name: playlist.title.clone(),
+        .filter(|(_, source)| source.matches_filter(&query.filter))
+        .map(|(index, source)| LibrarySourceInfo {
+            name: source.title.clone(),
             index,
-            has_cover: playlist.cover_source.is_some(),
-            format: Some(playlist.format_labels().join(" / "))
+            has_cover: source.cover_source.is_some(),
+            format: Some(source.format_labels().join(" / "))
                 .filter(|labels| !labels.is_empty()),
-            bitrate_kbps: playlist.average_bitrate_kbps(),
+            bitrate_kbps: source.average_bitrate_kbps(),
         })
         .collect();
-    Json(playlists)
+    Json(sources)
 }
 
-async fn get_playlist_tracks(
+async fn get_source_tracks(
     State(server_state): State<ServerState>,
     Path(index): Path<usize>,
 ) -> Result<Json<Vec<TrackInfo>>, StatusCode> {
     let player = server_state.player.lock().await;
-    if index >= player.library.playlists.len() {
+    if index >= player.library.sources.len() {
         return Err(StatusCode::NOT_FOUND);
     }
-    let playlist = &player.library.playlists[index];
-    let tracks: Vec<TrackInfo> = playlist.tracks
+    let source = &player.library.sources[index];
+    let tracks: Vec<TrackInfo> = source.tracks
         .iter()
         .enumerate()
         .map(|(track_index, track)| TrackInfo {
@@ -177,7 +177,7 @@ async fn get_playlist_tracks(
     Ok(Json(tracks))
 }
 
-async fn get_playlist_cover(
+async fn get_source_cover(
     State(server_state): State<ServerState>,
     Path(index): Path<usize>,
 ) -> Result<impl IntoResponse, StatusCode> {
@@ -185,7 +185,7 @@ async fn get_playlist_cover(
     // while the file is read.
     let cover_source = {
         let player = server_state.player.lock().await;
-        player.library.playlists
+        player.library.sources
             .get(index)
             .ok_or(StatusCode::NOT_FOUND)?
             .cover_source
@@ -207,7 +207,7 @@ async fn get_playlist_cover(
         header::CONTENT_TYPE,
         mime.parse().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     );
-    // Covers now come off the disk on every request and the playlist list is
+    // Covers now come off the disk on every request and the source list is
     // re-rendered often, so let the browser hold on to them.
     headers.insert(
         header::CACHE_CONTROL,
@@ -232,21 +232,21 @@ async fn play_stream(
     Ok(StatusCode::OK)
 }
 
-async fn play_playlist(
+async fn play_source(
     State(server_state): State<ServerState>,
     Path(index): Path<usize>,
 ) -> Result<StatusCode, StatusCode> {
     let mut player = server_state.player.lock().await;
-    player.play_playlist(index);
+    player.play_source(index);
     Ok(StatusCode::OK)
 }
 
-async fn play_playlist_track(
+async fn play_source_track(
     State(server_state): State<ServerState>,
     Path((index, track_index)): Path<(usize, usize)>,
 ) -> Result<StatusCode, StatusCode> {
     let mut player = server_state.player.lock().await;
-    player.play_playlist_track(index, track_index);
+    player.play_source_track(index, track_index);
     Ok(StatusCode::OK)
 }
 
@@ -282,11 +282,11 @@ async fn previous_track(
     Ok(StatusCode::OK)
 }
 
-async fn upload_playlist(
+async fn upload_folder(
     State(server_state): State<ServerState>,
     mut multipart: Multipart,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let mut playlist_name = String::new();
+    let mut folder_name = String::new();
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
 
     while let Some(field) = multipart.next_field().await
@@ -294,9 +294,9 @@ async fn upload_playlist(
         
         let field_name = field.name().unwrap_or("").to_string();
         
-        if field_name == "playlistName" {
-            playlist_name = field.text().await
-                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Error reading playlist name: {}", e)))?;
+        if field_name == "folderName" {
+            folder_name = field.text().await
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("Error reading folder name: {}", e)))?;
         } else if field_name.starts_with("file-") {
             let file_name = field.file_name().unwrap_or("unknown").to_string();
             let bytes = field.bytes().await
@@ -305,8 +305,8 @@ async fn upload_playlist(
         }
     }
 
-    if playlist_name.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "Playlist name is required".to_string()));
+    if folder_name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Folder name is required".to_string()));
     }
 
     if files.is_empty() {
@@ -318,15 +318,15 @@ async fn upload_playlist(
     let library_folder = player.library.folder.clone();
     drop(player);
 
-    // Create playlist directory
-    let playlist_path = PathBuf::from(&library_folder).join(&playlist_name);
-    tokio::fs::create_dir_all(&playlist_path)
+    // Create the folder
+    let folder_path = PathBuf::from(&library_folder).join(&folder_name);
+    tokio::fs::create_dir_all(&folder_path)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Error creating directory: {}", e)))?;
 
-    // Write files to the playlist directory
+    // Write the files into it
     for (filename, data) in files {
-        let file_path = playlist_path.join(&filename);
+        let file_path = folder_path.join(&filename);
         tokio::fs::write(&file_path, data)
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Error writing file: {}", e)))?;
@@ -355,16 +355,16 @@ async fn upload_playlist(
 
 async fn download_track(
     State(server_state): State<ServerState>,
-    Path((playlist_index, track_index)): Path<(usize, usize)>,
+    Path((source_index, track_index)): Path<(usize, usize)>,
     request: Request,
 ) -> Result<Response, StatusCode> {
     // Take only the path from the library, so the player lock is not held
     // while the file is sent.
     let file_path = {
         let player = server_state.player.lock().await;
-        player.library.playlists
-            .get(playlist_index)
-            .and_then(|playlist| playlist.tracks.get(track_index))
+        player.library.sources
+            .get(source_index)
+            .and_then(|source| source.tracks.get(track_index))
             .ok_or(StatusCode::NOT_FOUND)?
             .filename
             .clone()
@@ -420,7 +420,7 @@ async fn get_queue(
         .iter()
         .enumerate()
         .map(|(index, item)| QueueItemInfo {
-            playlist_name: item.playlist_name.clone(),
+            source_name: item.source_name.clone(),
             track_title: item.track_title.clone(),
             track_artist: item.track_artist.clone(),
             index,
@@ -431,7 +431,7 @@ async fn get_queue(
 
 #[derive(serde::Deserialize)]
 struct AddToQueueRequest {
-    playlist_index: usize,
+    source_index: usize,
     track_index: usize,
 }
 
@@ -440,7 +440,7 @@ async fn add_to_queue(
     Json(payload): Json<AddToQueueRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let mut player = server_state.player.lock().await;
-    player.add_to_queue(payload.playlist_index, payload.track_index)
+    player.add_to_queue(payload.source_index, payload.track_index)
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(StatusCode::OK)
 }
@@ -484,18 +484,18 @@ pub async fn start_server(
     let api_routes = Router::new()
         .route("/streams", get(get_streams))
         .route("/stream-logo/{name}", get(get_stream_logo))
-        .route("/playlists", get(get_playlists))
-        .route("/playlist/{index}/tracks", get(get_playlist_tracks))
-        .route("/playlist/{index}/cover", get(get_playlist_cover))
-        .route("/playlist/{index}/track/{track_index}/download", get(download_track))
+        .route("/sources", get(get_sources))
+        .route("/source/{index}/tracks", get(get_source_tracks))
+        .route("/source/{index}/cover", get(get_source_cover))
+        .route("/source/{index}/track/{track_index}/download", get(download_track))
         .route("/play/stream/{index}", post(play_stream))
-        .route("/play/playlist/{index}", post(play_playlist))
-        .route("/play/playlist/{index}/{track_index}", post(play_playlist_track))
+        .route("/play/source/{index}", post(play_source))
+        .route("/play/source/{index}/{track_index}", post(play_source_track))
         .route("/play/pause", post(play_pause))
         .route("/stop", post(stop))
         .route("/next", post(next_track))
         .route("/previous", post(previous_track))
-        .route("/upload-playlist", post(upload_playlist))
+        .route("/upload-folder", post(upload_folder))
         .route("/queue", get(get_queue))
         .route("/queue/add", post(add_to_queue))
         .route("/queue/remove/{index}", post(remove_from_queue))

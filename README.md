@@ -1,7 +1,7 @@
 # Miconau (MIDI controlled audio player)
 
 A audio player that is controlled via MIDI note-on events.
-On startup, the application will scan your audio library and assign every album to a white key on the keyboard.
+On startup, the application will scan your audio library and assign every folder of audio files to a white key on the keyboard.
 You can control the audio with the black keys. Uses mpv under the hood which can play a lot of audio file and stream formats.
 
 ## Usage
@@ -20,8 +20,8 @@ cargo run --bin miconau -- --library-folder /mnt/usb1/Music --streams-folder ~/.
 
 Streams are configured separately from the music library. Point
 `--streams-folder` at a folder containing a `streams.txt`, and the streams in it
-are assigned to the lowest white keys, below the albums. The argument is
-optional: without it, the white keys start at the first album.
+are assigned to the lowest white keys, below the folders. The argument is
+optional: without it, the white keys start at the first folder.
 
 `streams.txt` holds one block per stream, separated by blank lines. A block is
 the name, the URL, and optionally the file name of a logo:
@@ -57,10 +57,10 @@ mpv --audio-device=help
 
 ![Key bindings](./assets/keys.jpg)
 
-- All white keys starting from note C in `start-octave`: play stream 1-n or playlist 1-n
+- All white keys starting from note C in `start-octave`: play stream 1-n or folder 1-n
 - D#: Stop
-- F#: Previous track in playlist
+- F#: Previous track
 - G#: Play/pause
-- A#: Next track in playlist
+- A#: Next track
 
 
