@@ -203,6 +203,18 @@ h1 {
     font-weight: 600;
 }
 
+/* Marks a Playlist (M3U file) among the Folders. */
+.source-kind {
+    flex-shrink: 0;
+    margin-left: 0.6rem;
+    padding: 0.05rem 0.35rem;
+    border: 1px solid currentColor;
+    border-radius: 0.25rem;
+    font-size: 0.65rem;
+    font-weight: 600;
+    opacity: 0.7;
+}
+
 .source-play-button {
     flex-shrink: 0;
     font-size: 0.85rem;

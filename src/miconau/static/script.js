@@ -28,10 +28,16 @@ function filterSources() {
   filterTimeout = setTimeout(loadSources, 200);
 }
 
-/// The rows currently on screen, by source name. Reusing them instead of
+/// The rows currently on screen, by `sourceKey`. Reusing them instead of
 /// rebuilding the list keeps expanded sources open, their tracks loaded and
 /// their covers displayed while a scan keeps filling the library.
 const sourceRows = new Map();
+
+/// Identifies a row across reloads. The name alone is not enough: a Folder
+/// and a Playlist can share one (`Mixes/Summer/` and `Mixes/Summer.m3u8`).
+function sourceKey(source) {
+  return `${source.kind}:${source.name}`;
+}
 
 /// Builds the row for a source. The row keeps its source index in
 /// `row.sourceIndex` and every handler reads it from there, because a scan
@@ -64,6 +70,13 @@ function createSourceRow(source) {
   titleSpan.className = 'source-title';
 
   summary.appendChild(titleSpan);
+  if (source.kind === 'playlist') {
+    const kindBadge = document.createElement('span');
+    kindBadge.textContent = 'M3U';
+    kindBadge.className = 'source-kind';
+    kindBadge.title = 'Playlist';
+    summary.appendChild(kindBadge);
+  }
   summary.insertAdjacentHTML('beforeend', audioFormatHtml(source.format, source.bitrate_kbps));
   details.appendChild(summary);
 
@@ -171,12 +184,12 @@ async function loadSources() {
     // recreating them, and only build the ones that are new.
     let previousRow = null;
     for (const source of sources) {
-      let row = sourceRows.get(source.name);
+      let row = sourceRows.get(sourceKey(source));
       if (row) {
         updateSourceIndex(row, source.index);
       } else {
         row = createSourceRow(source);
-        sourceRows.set(source.name, row);
+        sourceRows.set(sourceKey(source), row);
       }
 
       const expectedNext = previousRow ? previousRow.nextSibling : sourcesContainer.firstChild;
@@ -187,11 +200,11 @@ async function loadSources() {
     }
 
     // Drop what the filter or a rescan removed.
-    const names = new Set(sources.map(source => source.name));
-    for (const [name, row] of sourceRows) {
-      if (!names.has(name)) {
+    const keys = new Set(sources.map(sourceKey));
+    for (const [key, row] of sourceRows) {
+      if (!keys.has(key)) {
         row.remove();
-        sourceRows.delete(name);
+        sourceRows.delete(key);
       }
     }
   } catch (error) {

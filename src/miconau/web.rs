@@ -4,7 +4,7 @@ use tokio::sync::Mutex;
 use tower::{ServiceBuilder, ServiceExt};
 use tower_http::services::{ServeDir, ServeFile};
 use std::{env::current_exe, path::PathBuf, sync::{Arc}};
-use crate::{library::Stream as AudioStream, player::{Player, PlayerState}};
+use crate::{library::{SourceKind, Stream as AudioStream}, player::{Player, PlayerState}};
 use std::error::Error;
 use axum::response::IntoResponse;
 use futures_util::stream::{Stream};
@@ -24,6 +24,8 @@ struct StreamInfo {
 #[derive(Serialize)]
 struct LibrarySourceInfo {
     name: String,
+    /// "folder" or "playlist". A Folder and a Playlist may share a name.
+    kind: &'static str,
     index: usize,
     has_cover: bool,
     /// Every format in the source, e.g. "FLAC" or "MP3 / FLAC".
@@ -144,6 +146,10 @@ async fn get_sources(
         .filter(|(_, source)| source.matches_filter(&query.filter))
         .map(|(index, source)| LibrarySourceInfo {
             name: source.title.clone(),
+            kind: match source.kind {
+                SourceKind::Folder => "folder",
+                SourceKind::Playlist => "playlist",
+            },
             index,
             has_cover: source.cover_source.is_some(),
             format: Some(source.format_labels().join(" / "))

@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A MIDI-controlled audio player: white keys play folders/streams, black keys are transport controls. mpv does the actual playback, driven over its JSON IPC socket. An optional web UI exposes the same controls plus a queue and folder upload. Vocabulary (Folder, Playlist, Source, …) is in `GLOSSARY.md`; ADRs in `docs/adr/`. Linux/macOS only (Windows unsupported).
+A MIDI-controlled audio player: white keys play folders, M3U playlists and streams, black keys are transport controls. mpv does the actual playback, driven over its JSON IPC socket. An optional web UI exposes the same controls plus a queue and folder upload. Vocabulary (Folder, Playlist, Source, …) is in `GLOSSARY.md`; ADRs in `docs/adr/`. Linux/macOS only (Windows unsupported).
 
 ## Commands
 
 ```bash
 cargo build
-cargo test                                   # 46 unit tests, all inline #[cfg(test)] modules
+cargo test                                   # 60 unit tests, all inline #[cfg(test)] modules
 cargo test library::tests::skips_hidden_files_and_folders   # single test
 cargo test library::                         # one module's tests
 cargo run --bin miconau -- --library-folder <lib> --start-octave 4 \
@@ -43,11 +43,15 @@ The player never blocks the lock on disk I/O. Anything that reads files while se
 
 **Source index stability.** `GET /api/sources?filter=` numbers sources *before* filtering, so an index always addresses the same source regardless of the filter. Filtering runs server-side because the track titles it searches are only fetched into the browser one source at a time.
 
-**mpv is never handed a folder.** `play_source` loads the first track with `Replace` and appends the rest one by one, so mpv's playlist is exactly the library's tracks. Handed the folder instead, mpv enumerates it itself (`--directory-filter-types` defaults to video,audio,image,archive,playlist) and plays everything the scan filtered out — the `cover.jpg` in every album folder included — while `queue` still mirrors only the scanned tracks.
+**mpv is never handed a folder or an M3U file.** `play_source` loads the first track with `Replace` and appends the rest one by one, so mpv's playlist is exactly the library's tracks. Handed the folder instead, mpv enumerates it itself (`--directory-filter-types` defaults to video,audio,image,archive,playlist) and plays everything the scan filtered out — the `cover.jpg` in every album folder included — while `queue` still mirrors only the scanned tracks. The same goes for a Playlist: its resolved tracks are loaded one by one, never the `.m3u` itself.
 
 **Queue vs. mpv playlist.** `Player::queue` is a UI mirror of what mpv has appended after the current position; `remove_from_queue`/`clear_queue` translate queue indices to mpv playlist indices via `playlist-pos + 1 + i`. `on_track_started` decides direction by comparing mpv's `path` property against the head of the queue rather than by position — going back and playing on are indistinguishable from position alone.
 
-**Folder identity.** A Folder is a *folder that directly contains audio files*; its title is the path relative to the library root (`Artist/Album`), which is what makes `Library::find_track` a folder lookup rather than a full scan. Only `.mp3`, `.flac`, `.wav`, `.ogg`, `.oga` and `.opus`, case-insensitive; dotfiles and Windows `$RECYCLE.BIN` folders skipped. (The upload form in the web UI is separately FLAC-only, hardcoded in `static/index.html` and `static/script.js`.)
+**Folder identity.** A Folder is a *folder that directly contains audio files*; its title is the path relative to the library root (`Artist/Album`), which is what makes `Library::find_track` a folder lookup rather than a full scan (it only ever matches `SourceKind::Folder`, since a Playlist can share a Folder's title). Only `.mp3`, `.flac`, `.wav`, `.ogg`, `.oga` and `.opus`, case-insensitive; dotfiles and Windows `$RECYCLE.BIN` folders skipped. (The upload form in the web UI is separately FLAC-only, hardcoded in `static/index.html` and `static/script.js`.)
+
+**Playlist identity.** A Playlist is an `.m3u`/`.m3u8` file (case-insensitive) found by the same scan; its title is its relative path without the extension, and on a title tie the Folder sorts first. `read_playlist` keeps an entry only if it resolves (relative to the M3U, `\` as separator, `file://` decoded) to an existing audio file *inside the library* and outside skipped folders — the download endpoint serves any listed track, so this boundary is a security check, not a nicety. URLs and nested playlists are skipped. A Playlist with nothing left, or whose entries are all tracks of its own folder (rippers' `Album.m3u`), is dropped. `#EXTINF` is ignored; non-UTF-8 files are read as Latin-1. Its tracks are read with `read_track` again, so they show up progressively like Folders.
+
+**Active source.** A track can be in a Folder and any number of Playlists, so its path can't say what is playing. `Player::active_source` (a `SourceId`: kind + title, since indices shift during a scan) is set by `play_source`/`play_source_track` and cleared by streams, stop, the error sound and `on_idle`; `source_info_for_file` passes it to `find_track` as the preferred source.
 
 **Format and bitrate.** `read_track` takes the format from lofty's `file_type()` (the contents, not the extension, so `.ogg`/`.oga` show their real codec) and records a bitrate only for lossy formats. A source row shows every format it contains and an average bitrate only when all its tracks are lossy with a known bitrate.
 
@@ -61,7 +65,7 @@ The player never blocks the lock on disk I/O. Anything that reads files while se
 
 ## Frontend
 
-`src/miconau/static/` — vanilla JS, no build step, served directly from the source tree with caching disabled. State arrives over SSE at `/api/notifications` (`playerState`, `libraryUpdated`, `queueUpdated`); everything else is fetch against `/api`. `libraryUpdated` triggers a full source reload, so `updateSourceIndex` re-points already-expanded rows instead of collapsing them.
+`src/miconau/static/` — vanilla JS, no build step, served directly from the source tree with caching disabled. State arrives over SSE at `/api/notifications` (`playerState`, `libraryUpdated`, `queueUpdated`); everything else is fetch against `/api`. `libraryUpdated` triggers a full source reload, so `updateSourceIndex` re-points already-expanded rows instead of collapsing them. Rows are keyed by `kind:name` (`sourceKey`), because a Folder and a Playlist can share a name.
 
 ## Streams folder conventions
 

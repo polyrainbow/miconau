@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::{Duration, Instant},
 };
 use lofty::file::FileType;
@@ -20,6 +20,7 @@ struct ScanProgress {
     folders: usize,
     tracks: usize,
     sources: usize,
+    playlists: usize,
 }
 
 impl ScanProgress {
@@ -31,6 +32,7 @@ impl ScanProgress {
             folders: 0,
             tracks: 0,
             sources: 0,
+            playlists: 0,
         }
     }
 
@@ -188,8 +190,196 @@ fn folder_title(dir: &Path, root: &Path) -> String {
     }
 }
 
+/// Name of a Playlist: the M3U file's path relative to the library root,
+/// without its extension (e.g. "Playlists/Road trip").
+fn playlist_title(path: &Path, root: &Path) -> String {
+    let without_extension = path.with_extension("");
+    let relative = without_extension.strip_prefix(root).unwrap_or(&without_extension);
+    relative.to_string_lossy().to_string()
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extensions.contains(&extension.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Whether a file or folder name is one the scan never looks into: dotfiles,
+/// and the Windows trash folders found on drives that were used on Windows,
+/// spelled `$RECYCLE.BIN` or `$Recycle.Bin` depending on the drive.
+fn is_skipped_name(name: &str) -> bool {
+    name.starts_with('.') || name.to_uppercase().contains("$RECYCLE.BIN")
+}
+
+/// The text of an M3U file. `.m3u8` is UTF-8 by definition, but plain `.m3u`
+/// files written by older Windows software are usually Latin-1, so anything
+/// that isn't valid UTF-8 is read as Latin-1 instead.
+fn decode_playlist(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        // Latin-1 maps every byte to the code point of the same value.
+        Err(_) => bytes.iter().map(|&byte| byte as char).collect(),
+    }
+}
+
+/// Decodes the `%XX` escapes of a `file://` URL.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let escaped = (bytes[i] == b'%')
+            .then(|| text.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                decoded.push(byte);
+                i += 3;
+            }
+            None => {
+                decoded.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).to_string()
+}
+
+/// Resolves `.` and `..` without touching the disk. Only used on absolute
+/// paths, where a `..` can never climb above the root.
+fn normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
+}
+
+/// Turns one line of an M3U file into the library track it points at, or
+/// says why it doesn't count. Only existing audio files inside the library
+/// are kept: everything the web UI lists can be downloaded, so a Playlist
+/// must not reach outside the library folder.
+///
+/// The returned path is spelled the way the scan spells it (the library
+/// folder joined with the relative path), so it compares equal to the same
+/// track found in its Folder.
+fn resolve_playlist_entry(
+    line: &str,
+    playlist_dir: &Path,
+    root: &Path,
+    absolute_root: &Path,
+    allowed_extensions: &[&str],
+) -> Result<PathBuf, &'static str> {
+    let entry = if let Some(path) = line.strip_prefix("file://") {
+        percent_decode(path)
+    } else if line.contains("://") {
+        return Err("not a local file");
+    } else {
+        line.to_string()
+    };
+    // Playlists written on Windows separate folders with backslashes.
+    let entry = entry.replace('\\', "/");
+
+    let absolute = std::path::absolute(playlist_dir.join(entry))
+        .map_err(|_| "not a valid path")?;
+    let relative = normalize(&absolute)
+        .strip_prefix(absolute_root)
+        .map_err(|_| "outside the library")?
+        .to_path_buf();
+
+    let skipped_folder = relative
+        .components()
+        .any(|component| is_skipped_name(&component.as_os_str().to_string_lossy()));
+    if skipped_folder {
+        return Err("in a folder the library skips");
+    }
+    if !has_extension(&relative, allowed_extensions) {
+        return Err("not a supported audio file");
+    }
+
+    let path = root.join(relative);
+    if !path.is_file() {
+        return Err("file not found");
+    }
+    Ok(path)
+}
+
+/// Reads an M3U file into a Playlist. Returns None when nothing in it is
+/// playable, and for the M3U files rippers put next to an album that list
+/// only the tracks of the folder they sit in (`own_tracks`): those would show
+/// every such Folder twice.
+fn read_playlist(
+    path: &Path,
+    root: &Path,
+    own_tracks: &[PathBuf],
+    allowed_extensions: &[&str],
+    progress: &mut ScanProgress,
+) -> Option<LibrarySource> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            println!("Could not read playlist {:?}: {}", path, error);
+            return None;
+        }
+    };
+    let playlist_dir = path.parent()?;
+    let absolute_root = normalize(&std::path::absolute(root).ok()?);
+
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for line in decode_playlist(&bytes).lines() {
+        let line = line.trim();
+        // `#EXTM3U`, `#EXTINF` and the like. EXTINF titles are ignored so a
+        // track shows the same title in a Playlist as in its Folder.
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        match resolve_playlist_entry(line, playlist_dir, root, &absolute_root, allowed_extensions) {
+            Ok(entry) => entries.push(entry),
+            Err(reason) => println!("Skipping {:?} in playlist {:?}: {}", line, path, reason),
+        }
+    }
+
+    if entries.is_empty() {
+        println!("Playlist {:?} has nothing playable, skipped.", path);
+        return None;
+    }
+    if entries.iter().all(|entry| own_tracks.contains(entry)) {
+        println!("Playlist {:?} only lists its own folder, skipped.", path);
+        return None;
+    }
+
+    let tracks: Vec<Track> = entries
+        .into_iter()
+        .map(|entry| {
+            progress.heartbeat(playlist_dir);
+            read_track(entry)
+        })
+        .collect();
+    let cover_source = tracks
+        .iter()
+        .find(|track| track.has_cover_art)
+        .map(|track| track.filename.clone());
+
+    Some(LibrarySource {
+        title: playlist_title(path, root),
+        tracks,
+        cover_source,
+        kind: SourceKind::Playlist,
+    })
+}
+
 /// Walks `dir` and all of its subfolders, handing every folder that directly
-/// contains audio files to `on_source` as a Folder.
+/// contains audio files to `on_source` as a Folder, and every M3U file in it
+/// as a Playlist.
 fn scan_folder(
     dir: &Path,
     root: &Path,
@@ -209,41 +399,30 @@ fn scan_folder(
     };
 
     let mut tracks: Vec<Track> = Vec::new();
+    let mut playlist_files: Vec<PathBuf> = Vec::new();
     let mut subfolders: Vec<PathBuf> = Vec::new();
 
     for entry in entries.flatten() {
         let path = entry.path();
-        let filename = entry.file_name().to_string_lossy().to_string();
-        if filename.starts_with(".") {
-            continue;
-        }
-
-        // Windows trash folders, found on drives that were used on Windows.
-        // Spelled `$RECYCLE.BIN` or `$Recycle.Bin` depending on the drive.
-        if filename.to_uppercase().contains("$RECYCLE.BIN") {
+        if is_skipped_name(&entry.file_name().to_string_lossy()) {
             continue;
         }
 
         if path.is_dir() {
             subfolders.push(path);
-            continue;
-        }
-
-        let is_audio_file = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(|extension| allowed_extensions.contains(&extension.to_lowercase().as_str()))
-            .unwrap_or(false);
-
-        if is_audio_file {
+        } else if has_extension(&path, allowed_extensions) {
             tracks.push(read_track(path));
             progress.tracks += 1;
             progress.heartbeat(dir);
+        } else if has_extension(&path, PLAYLIST_EXTENSIONS) {
+            playlist_files.push(path);
         }
     }
 
+    tracks.sort_by_key(|a| a.filename.clone());
+    let own_tracks: Vec<PathBuf> = tracks.iter().map(|track| track.filename.clone()).collect();
+
     if !tracks.is_empty() {
-        tracks.sort_by_key(|a| a.filename.clone());
 
         // The first track's artwork represents the folder. Only the path is
         // kept; the image is read when it is served.
@@ -256,6 +435,7 @@ fn scan_folder(
             title: folder_title(dir, root),
             tracks,
             cover_source,
+            kind: SourceKind::Folder,
         };
 
         println!("Folder found: {} ({} tracks)", folder.title, folder.tracks.len());
@@ -263,11 +443,24 @@ fn scan_folder(
         on_source(folder);
     }
 
+    playlist_files.sort();
+    for playlist_file in playlist_files {
+        if let Some(playlist) = read_playlist(&playlist_file, root, &own_tracks, allowed_extensions, progress) {
+            println!("Playlist found: {} ({} tracks)", playlist.title, playlist.tracks.len());
+            progress.sources += 1;
+            progress.playlists += 1;
+            on_source(playlist);
+        }
+    }
+
     subfolders.sort();
     for subfolder in subfolders {
         scan_folder(&subfolder, root, allowed_extensions, on_source, progress);
     }
 }
+
+/// Extensions of the M3U files read as Playlists, matched case-insensitively.
+const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8"];
 
 /// Walks the library folder, handing every source to `on_source` the
 /// moment it is found. Lets callers fill a library progressively instead of
@@ -281,9 +474,10 @@ pub fn scan_sources(library_folder: &str, on_source: &mut dyn FnMut(LibrarySourc
     scan_folder(&root, &root, &allowed_extensions, on_source, &mut progress);
 
     println!(
-        "Scan finished in {}: {} sources, {} tracks in {} folders.",
+        "Scan finished in {}: {} sources ({} playlists), {} tracks in {} folders.",
         format_duration(progress.started.elapsed()),
         progress.sources,
+        progress.playlists,
         progress.tracks,
         progress.folders,
     );
@@ -365,8 +559,30 @@ pub fn read_streams(streams_folder: &str) -> Vec<Stream> {
 
 /// Sort key for sources. Also used to keep the list ordered while a
 /// background scan is still filling it.
-fn source_sort_key(title: &str) -> String {
-    title.to_lowercase()
+/// A Folder and a Playlist can share a title (`Mixes/Summer/` and
+/// `Mixes/Summer.m3u8`); the Folder then comes first.
+fn source_sort_key(source: &LibrarySource) -> (String, u8) {
+    let kind_order = match source.kind {
+        SourceKind::Folder => 0,
+        SourceKind::Playlist => 1,
+    };
+    (source.title.to_lowercase(), kind_order)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    /// A folder that directly contains tracks.
+    Folder,
+    /// An M3U or M3U8 file listing tracks from anywhere in the library.
+    Playlist,
+}
+
+/// Names a LibrarySource independently of its index, which shifts whenever
+/// a scan inserts a source before it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceId {
+    pub kind: SourceKind,
+    pub title: String,
 }
 
 /// A Source that comes from the library rather than from the streams file.
@@ -377,9 +593,21 @@ pub struct LibrarySource {
     /// Holding the path instead of the image keeps a large library's covers
     /// out of memory.
     pub cover_source: Option<PathBuf>,
+    pub kind: SourceKind,
 }
 
 impl LibrarySource {
+    fn track(&self, file_path: &Path) -> Option<&Track> {
+        self.tracks.iter().find(|track| track.filename == file_path)
+    }
+
+    pub fn id(&self) -> SourceId {
+        SourceId {
+            kind: self.kind,
+            title: self.title.clone(),
+        }
+    }
+
     /// Whether this source should be shown for `filter`. Every word of the
     /// filter has to turn up somewhere in the source - its own title, or the
     /// title or artist of one of its tracks - but they may turn up in
@@ -442,7 +670,7 @@ pub struct Stream {
 
 pub struct Library {
     pub folder: String,
-    /// The Folders, sorted by title. Streams are Sources too, but they come
+    /// The Folders and Playlists, sorted by title. Streams are Sources too, but they come
     /// from outside the library and are kept apart in `streams`.
     pub sources: Vec<LibrarySource>,
     pub streams: Vec<Stream>,
@@ -461,22 +689,41 @@ impl Library {
     /// Inserts a source at its sorted position, so the library stays ordered
     /// even while a background scan is still adding to it.
     pub fn insert_source(&mut self, source: LibrarySource) {
-        let key = source_sort_key(&source.title);
+        let key = source_sort_key(&source);
         let position = self
             .sources
-            .partition_point(|existing| source_sort_key(&existing.title) <= key);
+            .partition_point(|existing| source_sort_key(existing) <= key);
         self.sources.insert(position, source);
     }
 
-    /// Finds the source and track a file belongs to. Tracks are grouped by
-    /// the folder they live in, so the file's own path says which source to
-    /// look in and no scan of the whole library is needed.
-    pub fn find_track(&self, file_path: &Path) -> Option<(&LibrarySource, &Track)> {
+    /// Finds the source and track a file belongs to: `preferred` if it holds
+    /// the file, otherwise the Folder the file lives in. A track can be in
+    /// any number of Playlists, so only the caller knows which one it is
+    /// playing from; its Folder, though, is given by its own path, so no scan
+    /// of the whole library is needed.
+    pub fn find_track(
+        &self,
+        file_path: &Path,
+        preferred: Option<&SourceId>,
+    ) -> Option<(&LibrarySource, &Track)> {
+        if let Some(preferred) = preferred {
+            let found = self
+                .sources
+                .iter()
+                .find(|source| source.kind == preferred.kind && source.title == preferred.title)
+                .and_then(|source| Some((source, source.track(file_path)?)));
+            if found.is_some() {
+                return found;
+            }
+        }
+
         let folder = file_path.parent()?;
         let title = folder_title(folder, Path::new(&self.folder));
-        let source = self.sources.iter().find(|source| source.title == title)?;
-        let track = source.tracks.iter().find(|track| track.filename == file_path)?;
-        Some((source, track))
+        let source = self
+            .sources
+            .iter()
+            .find(|source| source.kind == SourceKind::Folder && source.title == title)?;
+        Some((source, source.track(file_path)?))
     }
 
     /// Logs the sources with the index each one is reachable at, both on the
@@ -728,7 +975,7 @@ mod tests {
         let scanned = library.scan();
 
         let (source, track) = scanned
-            .find_track(&library.path.join("Artist/Album/02.mp3"))
+            .find_track(&library.path.join("Artist/Album/02.mp3"), None)
             .expect("track should be found");
         assert_eq!(source.title, title(&["Artist", "Album"]));
         assert_eq!(track.display_title(), "02");
@@ -741,7 +988,7 @@ mod tests {
         let scanned = library.scan();
 
         let (source, _) = scanned
-            .find_track(&library.path.join("01.mp3"))
+            .find_track(&library.path.join("01.mp3"), None)
             .expect("track should be found");
         assert_eq!(source.title, library.name());
     }
@@ -753,8 +1000,8 @@ mod tests {
         let scanned = library.scan();
 
         // a stream, and a file in a folder the library does know
-        assert!(scanned.find_track(Path::new("http://example.com/stream")).is_none());
-        assert!(scanned.find_track(&library.path.join("Album/99.mp3")).is_none());
+        assert!(scanned.find_track(Path::new("http://example.com/stream"), None).is_none());
+        assert!(scanned.find_track(&library.path.join("Album/99.mp3"), None).is_none());
     }
 
     #[test]
@@ -905,6 +1152,7 @@ mod tests {
             title: title.to_string(),
             tracks: Vec::new(),
             cover_source: None,
+            kind: SourceKind::Folder,
         }
     }
 
@@ -972,6 +1220,7 @@ mod tests {
                 track("03 Untagged Song.mp3", None, None),
             ],
             cover_source: None,
+            kind: SourceKind::Folder,
         }
     }
 
@@ -1082,6 +1331,304 @@ mod tests {
                 .collect::<Vec<String>>(),
             vec!["Album".to_string()]
         );
+    }
+
+    // --- Playlists (M3U / M3U8 files) ---
+
+    fn playlists(library: &Library) -> Vec<&LibrarySource> {
+        library
+            .sources
+            .iter()
+            .filter(|source| source.kind == SourceKind::Playlist)
+            .collect()
+    }
+
+    /// The tracks of a source as paths relative to the library root, which
+    /// reads far better in an assertion than absolute temp paths.
+    fn relative_tracks(library: &TempLibrary, source: &LibrarySource) -> Vec<String> {
+        source
+            .tracks
+            .iter()
+            .map(|track| {
+                track
+                    .filename
+                    .strip_prefix(&library.path)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace(MAIN_SEPARATOR, "/")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn finds_playlists_with_tracks_from_several_folders() {
+        let library = TempLibrary::new("playlist-basic");
+        library
+            .file("A/Album/01.mp3", "")
+            .file("A/Album/02.mp3", "")
+            .file("B/Other/01.flac", "")
+            .file("Playlists/Road trip.m3u8", "../B/Other/01.flac\n../A/Album/02.mp3\n../A/Album/01.mp3\n");
+
+        let scanned = library.scan();
+        let found = playlists(&scanned);
+        assert_eq!(found.len(), 1);
+        // named by its path without the extension
+        assert_eq!(found[0].title, title(&["Playlists", "Road trip"]));
+        // in the file's order, not sorted
+        assert_eq!(
+            relative_tracks(&library, found[0]),
+            vec!["B/Other/01.flac", "A/Album/02.mp3", "A/Album/01.mp3"]
+        );
+    }
+
+    #[test]
+    fn playlist_keeps_duplicate_entries() {
+        let library = TempLibrary::new("playlist-duplicates");
+        library
+            .file("Album/01.mp3", "")
+            .file("Mix.m3u", "Album/01.mp3\nAlbum/01.mp3\n");
+
+        let scanned = library.scan();
+        assert_eq!(
+            relative_tracks(&library, playlists(&scanned)[0]),
+            vec!["Album/01.mp3", "Album/01.mp3"]
+        );
+    }
+
+    #[test]
+    fn playlist_ignores_comments_and_extinf_titles() {
+        let library = TempLibrary::new("playlist-comments");
+        library
+            .file("Album/01.mp3", "")
+            .file(
+                "Mix.m3u",
+                "#EXTM3U\n#EXTINF:123,Someone - Not The Tag Title\nAlbum/01.mp3\n\n   \n",
+            );
+
+        let scanned = library.scan();
+        let found = playlists(&scanned);
+        assert_eq!(found[0].tracks.len(), 1);
+        assert_eq!(found[0].tracks[0].display_title(), "01");
+    }
+
+    #[test]
+    fn playlist_resolves_backslashes_absolute_paths_and_file_urls() {
+        let library = TempLibrary::new("playlist-path-forms");
+        library
+            .file("Artist/Album/01.mp3", "")
+            .file("Artist/Album/02.mp3", "")
+            .file("Artist/Sigur Rós/03.mp3", "");
+        let absolute = library.path.join("Artist/Album/02.mp3");
+        let file_url = format!(
+            "file://{}",
+            library.path.join("Artist/Sigur%20R%C3%B3s/03.mp3").to_string_lossy()
+        );
+        library.file(
+            "Lists/Mix.m3u8",
+            &format!(
+                "..\\Artist\\Album\\01.mp3\n{}\n{}\n",
+                absolute.to_string_lossy(),
+                file_url
+            ),
+        );
+
+        let scanned = library.scan();
+        assert_eq!(
+            relative_tracks(&library, playlists(&scanned)[0]),
+            vec!["Artist/Album/01.mp3", "Artist/Album/02.mp3", "Artist/Sigur Rós/03.mp3"]
+        );
+    }
+
+    #[test]
+    fn playlist_skips_entries_that_are_not_library_tracks() {
+        let library = TempLibrary::new("playlist-skips");
+        let outside = TempLibrary::new("playlist-skips-outside");
+        outside.file("Elsewhere/01.mp3", "");
+        library
+            .file("Album/01.mp3", "")
+            .file("Album/cover.jpg", "")
+            .file("Album/notes.m4a", "")
+            .file(".hidden/01.mp3", "")
+            .file("Other.m3u", "Album/01.mp3\n");
+        library.file(
+            "Lists/Mix.m3u",
+            &[
+                "../Album/01.mp3",
+                "../Album/missing.mp3",
+                "../Album/cover.jpg",
+                "../Album/notes.m4a",
+                "../.hidden/01.mp3",
+                "http://example.com/stream.mp3",
+                "../Other.m3u",
+                &outside.path.join("Elsewhere/01.mp3").to_string_lossy(),
+                &format!("../../{}/Elsewhere/01.mp3", outside.name()),
+            ]
+            .join("\n"),
+        );
+
+        let scanned = library.scan();
+        let mix = playlists(&scanned)
+            .into_iter()
+            .find(|playlist| playlist.title == title(&["Lists", "Mix"]))
+            .unwrap();
+        assert_eq!(relative_tracks(&library, mix), vec!["Album/01.mp3"]);
+    }
+
+    #[test]
+    fn a_playlist_without_playable_entries_is_dropped() {
+        let library = TempLibrary::new("playlist-empty");
+        library
+            .file("Album/01.mp3", "")
+            .file("Empty.m3u", "#EXTM3U\n")
+            .file("Broken.m3u8", "gone.mp3\nhttp://example.com/a\n");
+
+        assert_eq!(library.source_titles(), vec!["Album"]);
+    }
+
+    /// Rippers put an m3u of the folder's own tracks next to them. Keeping
+    /// those would list every Folder twice.
+    #[test]
+    fn a_playlist_of_only_its_own_folder_is_dropped() {
+        let library = TempLibrary::new("playlist-ripper");
+        library
+            .file("Album/01.mp3", "")
+            .file("Album/02.mp3", "")
+            .file("Album/Album.m3u", "01.mp3\n02.mp3\n")
+            .file("Album/Half.m3u", "02.mp3\n")
+            .file("Other/01.mp3", "")
+            .file("Album/Mixed.m3u", "01.mp3\n../Other/01.mp3\n");
+
+        let scanned = library.scan();
+        let titles: Vec<String> = playlists(&scanned)
+            .iter()
+            .map(|playlist| playlist.title.clone())
+            .collect();
+        assert_eq!(titles, vec![title(&["Album", "Mixed"])]);
+    }
+
+    #[test]
+    fn playlist_extensions_match_case_insensitively() {
+        let library = TempLibrary::new("playlist-extensions");
+        library
+            .file("Album/01.mp3", "")
+            .file("One.M3U", "Album/01.mp3")
+            .file("Two.M3u8", "Album/01.mp3")
+            .file("Three.pls", "Album/01.mp3");
+
+        let scanned = library.scan();
+        assert_eq!(playlists(&scanned).len(), 2);
+    }
+
+    #[test]
+    fn m3u_files_fall_back_to_latin1() {
+        let library = TempLibrary::new("playlist-latin1");
+        library.file("Café/01.mp3", "");
+        // "Café/01.mp3" in Latin-1: é is the single byte 0xE9
+        library.bytes("Old.m3u", b"Caf\xE9/01.mp3\n");
+        // and a UTF-8 file with a byte order mark
+        library.bytes("New.m3u8", "\u{FEFF}Café/01.mp3\n".as_bytes());
+
+        let scanned = library.scan();
+        for playlist in playlists(&scanned) {
+            assert_eq!(relative_tracks(&library, playlist), vec!["Café/01.mp3"]);
+        }
+        assert_eq!(playlists(&scanned).len(), 2);
+    }
+
+    #[test]
+    fn playlist_cover_is_the_first_track_that_has_one() {
+        let library = TempLibrary::new("playlist-cover");
+        library.file("Plain/01.mp3", "");
+        write_mp3_with_cover(&library, "Covered/01.mp3");
+        library.file("Mix.m3u", "Plain/01.mp3\nCovered/01.mp3\n");
+
+        let scanned = library.scan();
+        assert_eq!(
+            playlists(&scanned)[0].cover_source,
+            Some(library.path.join("Covered/01.mp3"))
+        );
+    }
+
+    #[test]
+    fn a_folder_sorts_before_a_playlist_of_the_same_name() {
+        let library = TempLibrary::new("playlist-same-name");
+        library
+            .file("Mixes/Summer/01.mp3", "")
+            .file("Other/01.mp3", "")
+            .file("Mixes/Summer.m3u", "../Other/01.mp3\n");
+
+        let scanned = library.scan();
+        let kinds: Vec<(String, SourceKind)> = scanned
+            .sources
+            .iter()
+            .map(|source| (source.title.clone(), source.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (title(&["Mixes", "Summer"]), SourceKind::Folder),
+                (title(&["Mixes", "Summer"]), SourceKind::Playlist),
+                ("Other".to_string(), SourceKind::Folder),
+            ]
+        );
+    }
+
+    #[test]
+    fn find_track_looks_in_folders_only() {
+        let library = TempLibrary::new("find-track-folders");
+        library
+            .file("Mixes/Summer/01.mp3", "")
+            .file("Mixes/Summer.m3u", "Summer/01.mp3\n../Other/01.mp3\n")
+            .file("Other/01.mp3", "");
+
+        let scanned = library.scan();
+        let (source, _) = scanned
+            .find_track(&library.path.join("Other/01.mp3"), None)
+            .unwrap();
+        assert_eq!(source.kind, SourceKind::Folder);
+        assert_eq!(source.title, "Other");
+    }
+
+    /// While a Playlist plays, "now playing" names it rather than the Folder
+    /// the track happens to live in.
+    #[test]
+    fn find_track_prefers_the_active_source() {
+        let library = TempLibrary::new("find-track-active");
+        library
+            .file("A/01.mp3", "")
+            .file("B/01.mp3", "")
+            .file("Mix.m3u", "A/01.mp3\n");
+
+        let scanned = library.scan();
+        let mix = SourceId { kind: SourceKind::Playlist, title: "Mix".to_string() };
+
+        let (source, _) = scanned
+            .find_track(&library.path.join("A/01.mp3"), Some(&mix))
+            .unwrap();
+        assert_eq!(source.kind, SourceKind::Playlist);
+
+        // a track the Playlist doesn't hold falls back to its Folder
+        let (source, _) = scanned
+            .find_track(&library.path.join("B/01.mp3"), Some(&mix))
+            .unwrap();
+        assert_eq!((source.kind, source.title.as_str()), (SourceKind::Folder, "B"));
+    }
+
+    #[test]
+    fn filter_finds_playlists_by_title() {
+        let library = TempLibrary::new("playlist-filter");
+        library
+            .file("Album/01.mp3", "")
+            .file("Road trip.m3u", "Album/01.mp3\n");
+
+        let scanned = library.scan();
+        let matching: Vec<&String> = scanned
+            .sources
+            .iter()
+            .filter(|source| source.matches_filter("road"))
+            .map(|source| &source.title)
+            .collect();
+        assert_eq!(matching, vec!["Road trip"]);
     }
 }
 

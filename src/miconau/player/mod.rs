@@ -4,7 +4,7 @@ use mpv_process::*;
 use mpvipc::{Event, Mpv, MpvCommand, NumberChangeOptions, PlaylistAddOptions};
 use tokio::sync::{broadcast};
 
-use crate::library::{Library};
+use crate::library::{Library, SourceId};
 use std::env;
 use std::ops::Deref;
 use std::path::Path;
@@ -56,6 +56,11 @@ pub struct Player {
     pub event_transmitter: broadcast::Sender<AppEvent>,
     _event_receiver: broadcast::Receiver<AppEvent>,
     pub queue: Vec<QueueItem>,
+    /// The Folder or Playlist last started, which "now playing" names. A
+    /// track can be in several sources, so its path alone can't say which
+    /// one it is playing from. Held by name rather than index, because the
+    /// indices shift while a scan inserts sources.
+    active_source: Option<SourceId>,
 }
 
 impl Player {
@@ -88,6 +93,7 @@ impl Player {
             event_transmitter,
             _event_receiver, // we need to keep the receiver to avoid dropping the channel
             queue: Vec::new(),
+            active_source: None,
         };
     }
 
@@ -134,6 +140,7 @@ impl Player {
 
         let source = self.library.sources.get(source_index).unwrap();
         let source_name = source.title.clone();
+        self.active_source = Some(source.id());
         println!("Playing source {}", source_name);
 
         let first_track = source.tracks.first().unwrap();
@@ -211,6 +218,7 @@ impl Player {
             let source = self.library.sources
                 .get(source_index).unwrap();
             let source_name = source.title.clone();
+            self.active_source = Some(source.id());
             let track = source.tracks
                 .get(track_index).unwrap();
             let track_path = &track.filename;
@@ -283,6 +291,7 @@ impl Player {
 
             // Clear queue since we replaced mpv's playlist with a stream
             self.queue.clear();
+            self.active_source = None;
             self.notify_queue_updated();
 
             self.set_state(PlayerState {
@@ -319,6 +328,7 @@ impl Player {
 
         // Clear queue since we replaced mpv's playlist
         self.queue.clear();
+        self.active_source = None;
         self.notify_queue_updated();
     }
 
@@ -379,11 +389,15 @@ impl Player {
         // Queue sync is handled by on_track_started when mpv fires StartFile event
     }
 
-    /// What to display for the file mpv is playing, looked up in the library.
+    /// What to display for the file mpv is playing, looked up in the library:
+    /// in the active source if it holds the file, otherwise in its Folder.
     /// Returns None for anything the library doesn't know, such as a stream or
     /// the error sound.
     fn source_info_for_file(&self, file_path: &str) -> Option<SourceInfo> {
-        let (source, track) = self.library.find_track(Path::new(file_path))?;
+        let (source, track) = self.library.find_track(
+            Path::new(file_path),
+            self.active_source.as_ref(),
+        )?;
         Some(SourceInfo::Track {
             track_title: track.display_title(),
             artist: track.artist.clone(),
@@ -396,6 +410,7 @@ impl Player {
             "stop",
             &[&"keep-playlist"],
         ).unwrap();
+        self.active_source = None;
 
         self.set_state(PlayerState {
             source_info: None,
@@ -549,6 +564,7 @@ impl Player {
         if !still_idle {
             return;
         }
+        self.active_source = None;
 
         self.set_state(PlayerState {
             source_info: None,
