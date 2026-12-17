@@ -4,13 +4,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A MIDI-controlled audio player: white keys play folders, M3U playlists and streams, black keys are transport controls. mpv does the actual playback, driven over its JSON IPC socket. An optional web UI exposes the same controls plus a queue and folder upload. Vocabulary (Folder, Playlist, Source, …) is in `GLOSSARY.md`; ADRs in `docs/adr/`. Linux/macOS only (Windows unsupported).
+A MIDI-controlled audio player: white keys play folders, M3U playlists and streams, black keys are transport controls. mpv does the actual playback, driven over its JSON IPC socket. An optional web UI exposes the same controls plus a queue and folder upload, and can play the library in the browser itself instead. Vocabulary (Folder, Playlist, Source, …) is in `GLOSSARY.md`; ADRs in `docs/adr/`. Linux/macOS only (Windows unsupported).
 
 ## Commands
 
 ```bash
 cargo build
-cargo test                                   # 64 unit tests, all inline #[cfg(test)] modules
+cargo test                                   # 68 unit tests, all inline #[cfg(test)] modules
 cargo test library::tests::skips_hidden_files_and_folders   # single test
 cargo test library::                         # one module's tests
 cargo run --bin miconau -- --library-folder <lib> --start-octave 4 \
@@ -55,6 +55,8 @@ The player never blocks the lock on disk I/O. Anything that reads files while se
 
 **Format and bitrate.** `read_track` takes the format from lofty's `file_type()` (the contents, not the extension, so `.ogg`/`.oga` show their real codec) and records a bitrate only for lossy formats. A source row shows every format it contains and an average bitrate only when all its tracks are lossy with a known bitrate.
 
+**Track paths.** Source and track indices shift while a scan runs and after an upload, so client playback, whose queue outlives both, refers to a track by its path relative to the library (`TrackInfo::path`, served by `GET /api/track?path=`). `Library::find_track_by_relative_path` only finds tracks the scan listed, which is what keeps the endpoint inside the library. A track that isn't found is a 503 rather than a 404 until `Library::is_complete`: clients skip a missing track, so a 404 during the scan after a restart would make them skip through their whole queue. Anything that fills a `Library` has to set `is_complete`.
+
 **Cover art.** The scan records only `has_cover_art` and a `cover_source` path — never the image bytes, which would be gigabytes for a large library. `read_cover_art` re-reads the file when a cover is actually served.
 
 **mpv stdout must keep being drained** (`player/mpv_process.rs`). Dropping the reader after startup closes the pipe; mpv (started with `-v`) writes more, gets SIGPIPE, and dies mid-IPC-handshake surfacing as `ConnectionReset`. A thread reads it for the process lifetime.
@@ -66,6 +68,15 @@ The player never blocks the lock on disk I/O. Anything that reads files while se
 ## Frontend
 
 `src/miconau/static/` — vanilla JS, no build step, served directly from the source tree with caching disabled. State arrives over SSE at `/api/notifications` (`playerState`, `libraryUpdated`, `queueUpdated`); everything else is fetch against `/api`. `libraryUpdated` triggers a full source reload, so `updateSourceIndex` re-points already-expanded rows instead of collapsing them. Rows are keyed by `kind:name` (`sourceKey`), because a Folder and a Playlist can share a name.
+
+The Output switch decides what `playback()` returns: `serverPlayback` (`script.js`, every control is a request) or `clientPlayback` (`client_playback.js`, plays in the browser). Both have the same methods, and all controls and rendering go through `playback()`. MIDI only ever reaches server playback.
+
+`ClientPlayback` follows `Player`'s rules, so a button does the same for either output; change both together. What isn't obvious about it:
+
+- It is private to the browser (ADR 0002) and never reports to the server. Items and position are saved in `localStorage` and restored paused; a `BroadcastChannel` keeps it to one playing tab, and only the tab that played last saves.
+- There are two `<audio>` elements, swapped on each track so the next one can preload. Events are ignored unless they come from the current element while `isLoaded`.
+- A browser reports an unreachable server, a missing track and an undecodable one with the same error, so `onError` asks the server with a HEAD request: skip the track, or pause and keep the place. A dropped connection often raises no error at all, which is what `watchForStall` is for.
+- Files are sent as they are, without transcoding. Chrome on Android and desktop is what it is tested for; Safari on iOS may not start the next track while the screen is locked.
 
 ## Streams folder conventions
 

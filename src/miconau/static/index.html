@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Miconau Player</title>
     <link rel="stylesheet" href="/styles.css">
+    <script src="/client_playback.js"></script>
     <script src="/script.js"></script>
 </head>
 <body>
@@ -33,7 +34,7 @@
             <h2>Queue</h2>
             <div class="queue-container">
                 <ul class="queue-list" id="queue"></ul>
-                <button class="clear-queue-button" id="clearQueueBtn" onclick="clearQueue()">Clear Queue</button>
+                <button class="clear-queue-button" id="clearQueueBtn" onclick="playback().clearQueue()">Clear Queue</button>
             </div>
             <p class="queue-empty" id="queueEmpty">Queue is empty</p>
         </div>
@@ -56,26 +57,39 @@
     </div>
 
     <div class="bottom-panel">
-        <p id="status">Loading...</p>
+        <div class="panel-header">
+            <p id="status">Loading...</p>
+            <fieldset class="output" id="output">
+                <legend>Play on</legend>
+                <label><input type="radio" name="output" value="server" checked><span>Server</span></label>
+                <label><input type="radio" name="output" value="client"><span>This device</span></label>
+            </fieldset>
+        </div>
+        <p id="playbackMessage" role="status"></p>
+        <div class="progress" id="progress" hidden>
+            <span id="progressTime"></span>
+            <input type="range" id="progressBar" min="0" step="any" aria-label="Position in the track">
+            <span id="progressDuration"></span>
+        </div>
         <div class="controls">
             <button
               class="transport-button"
-              onclick="playPause()" id="playPauseBtn">
+              onclick="playback().playPause()" id="playPauseBtn">
                 <img src="/icons/play_pause.svg" alt="Play/Pause">
             </button>
             <button
               class="transport-button"
-              onclick="previousTrack()">
+              onclick="playback().previous()">
                 <img src="/icons/skip_previous.svg" alt="Previous">
             </button>
             <button
               class="transport-button"
-              onclick="nextTrack()">
+              onclick="playback().next()">
                 <img src="/icons/skip_next.svg" alt="Next">
             </button>
             <button
               class="transport-button"
-              onclick="stop()">
+              onclick="playback().stop()">
                 <img src="/icons/stop.svg" alt="Stop">
             </button>
         </div>

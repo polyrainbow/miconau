@@ -58,6 +58,28 @@ are played; URLs, missing files and nested playlists are skipped and logged. A
 playlist that only lists the tracks of its own folder, like the `Album.m3u` many
 rippers write, is skipped, since the folder already plays those.
 
+## Playing on other devices
+
+With `--address`, miconau serves a web UI that any phone or computer in the
+network can open:
+
+```
+cargo run --bin miconau -- --library-folder /mnt/usb1/Music --start-octave 4 --address 0.0.0.0:8080
+```
+
+The switch at the bottom chooses where music plays:
+
+- **Server**: on the machine miconau runs on. Everyone shares this playback, and
+  it is the one the MIDI keys control.
+- **This device**: in the browser, with a queue of its own. Nobody else sees or
+  controls it, and the MIDI keys don't affect it.
+
+Files are sent as they are, so a device can only play the formats its browser
+supports, and skips the others. Streams are played straight from the station.
+
+There is no login and no encryption: anyone who can reach the address can play,
+upload and download. Only use it in a network you trust.
+
 ## List available audio devices
 
 Use mpv to list available audio devices:

@@ -1,11 +1,14 @@
+/// The streams as last loaded, by index.
+let streams = [];
+
 async function loadStreams() {
   try {
     const response = await fetch('/api/streams');
-    const streams = await response.json();
+    streams = await response.json();
     const streamsContainer = document.getElementById('streams');
     streamsContainer.innerHTML = streams.map(stream => `
             <button class="stream-item" 
-                 onclick="playStream(${stream.index})"
+                 onclick="playback().playStream(streams[${stream.index}])"
                  data-name="${stream.name}">
                  ${stream.logo_svg
         ? `<img src="/api/stream-logo/${stream.name}" alt="${stream.name} icon" class="stream-icon">`
@@ -48,6 +51,7 @@ function createSourceRow(source) {
   const sourceWrapper = document.createElement('div');
   sourceWrapper.className = 'source';
   sourceWrapper.sourceIndex = source.index;
+  const currentSource = () => ({ index: sourceWrapper.sourceIndex, name: source.name });
 
   // Details element for expandable tracks
   const details = document.createElement('details');
@@ -85,7 +89,7 @@ function createSourceRow(source) {
   innerPlayBtn.textContent = '▶ Play';
   innerPlayBtn.className = 'source-play-button-inner';
   innerPlayBtn.addEventListener('click', () => {
-    playSource(sourceWrapper.sourceIndex);
+    playback().playSource(currentSource());
   });
   details.appendChild(innerPlayBtn);
 
@@ -101,11 +105,11 @@ function createSourceRow(source) {
     if (!button || !button.dataset.trackIndex) return;
     const trackIndex = Number(button.dataset.trackIndex);
     if (button.classList.contains('track-play-button')) {
-      playSourceTrack(sourceWrapper.sourceIndex, trackIndex);
+      playback().playSourceTrack(currentSource(), trackIndex);
     } else if (button.classList.contains('track-download-button')) {
       downloadTrack(sourceWrapper.sourceIndex, trackIndex);
     } else {
-      addToQueue(sourceWrapper.sourceIndex, trackIndex);
+      playback().addToQueue(currentSource(), trackIndex);
     }
   });
 
@@ -114,7 +118,7 @@ function createSourceRow(source) {
   playBtn.textContent = '▶';
   playBtn.className = 'source-play-button';
   playBtn.addEventListener('click', () => {
-    playSource(sourceWrapper.sourceIndex);
+    playback().playSource(currentSource());
   });
 
   // Lazy load tracks when opening
@@ -231,44 +235,145 @@ function escapeHtml(str) {
     .replace(/'/g, '&#039;');
 }
 
-async function playStream(index) {
-  await fetch(`/api/play/stream/${index}`, { method: 'POST' });
-}
+/// Server playback, with the same controls as ClientPlayback. Every control is
+/// a request; what it changed comes back as a notification.
+const serverPlayback = {
+  state: null,
+  queue: [],
 
-async function playSource(index) {
-  await fetch(`/api/play/source/${index}`, { method: 'POST' });
-}
+  playStream: stream => post(`/api/play/stream/${stream.index}`),
+  playSource: source => post(`/api/play/source/${source.index}`),
+  playSourceTrack: (source, trackIndex) => post(`/api/play/source/${source.index}/${trackIndex}`),
+  playPause: () => post('/api/play/pause'),
+  stop: () => post('/api/stop'),
+  next: () => post('/api/next'),
+  previous: () => post('/api/previous'),
+  addToQueue: (source, trackIndex) => post('/api/queue/add', {
+    source_index: source.index,
+    track_index: trackIndex,
+  }),
+  removeFromQueue: index => post(`/api/queue/remove/${index}`),
+  clearQueue: () => post('/api/queue/clear'),
+};
 
-async function playSourceTrack(sourceIndex, trackIndex) {
-  await fetch(
-    `/api/play/source/${sourceIndex}/${trackIndex}`,
-    { method: 'POST' },
-  );
-}
-
-async function playPause() {
-  await fetch('/api/play/pause', { method: 'POST' });
-}
-
-async function stop() {
-  await fetch('/api/stop', { method: 'POST' });
-}
-
-async function nextTrack() {
-  await fetch('/api/next', { method: 'POST' });
-}
-
-async function previousTrack() {
-  await fetch('/api/previous', { method: 'POST' });
-}
-
-async function loadQueue() {
+async function post(url, body) {
   try {
-    const response = await fetch('/api/queue');
-    const queue = await response.json();
-    renderQueue(queue);
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body && JSON.stringify(body),
+    });
+    if (!response.ok) console.error(`Error from ${url}:`, await response.text());
   } catch (error) {
-    console.error('Error loading queue:', error);
+    console.error(`Error from ${url}:`, error);
+  }
+}
+
+let clientPlayback;
+
+const OUTPUT_KEY = 'output';
+/// Which playback the controls act on: 'server' or 'client'.
+let output = localStorage.getItem(OUTPUT_KEY) === 'client' ? 'client' : 'server';
+
+/// The playback of the selected output.
+function playback() {
+  return output === 'client' ? clientPlayback : serverPlayback;
+}
+
+function selectOutput(selected) {
+  // What this device plays could no longer be controlled. The server plays
+  // on, since others may be listening.
+  if (selected === 'server') clientPlayback.pause();
+  output = selected;
+  localStorage.setItem(OUTPUT_KEY, output);
+  renderPlayback();
+}
+
+/// Shows the selected output. The other one isn't shown anywhere.
+function renderPlayback() {
+  const { state, queue, message } = playback();
+  if (state) renderState(state);
+  renderQueue(queue);
+  document.getElementById('playbackMessage').textContent = message || '';
+  renderProgress();
+}
+
+/// Whether the user is dragging the progress bar, which must then not follow
+/// the playback.
+let isSeeking = false;
+
+let progressFrame;
+
+/// While a track plays this repeats itself every frame, so the bar moves
+/// smoothly. The browser's own timeupdate events come only about four times a
+/// second.
+function renderProgress() {
+  cancelAnimationFrame(progressFrame);
+  const progress = output === 'client' ? clientPlayback.progress : null;
+  document.getElementById('progress').hidden = !progress;
+  if (!progress) return;
+  if (clientPlayback.mode === 'Playing') {
+    progressFrame = requestAnimationFrame(renderProgress);
+  }
+  if (isSeeking) return;
+
+  const bar = document.getElementById('progressBar');
+  if (Number(bar.max) !== progress.duration) bar.max = progress.duration;
+  bar.value = progress.time;
+  setText('progressTime', formatTime(progress.time));
+  setText('progressDuration', formatTime(progress.duration));
+}
+
+/// Leaves the page alone if the text is already there, which it is on nearly
+/// every frame.
+function setText(id, text) {
+  const element = document.getElementById(id);
+  if (element.textContent !== text) element.textContent = text;
+}
+
+function formatTime(seconds) {
+  const total = Math.floor(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const paddedSeconds = String(total % 60).padStart(2, '0');
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${paddedSeconds}`
+    : `${minutes}:${paddedSeconds}`;
+}
+
+function setUpPlayback() {
+  clientPlayback = new ClientPlayback({
+    onChange: () => { if (output === 'client') renderPlayback(); },
+    onProgress: renderProgress,
+  });
+
+  for (const radio of document.querySelectorAll('#output input')) {
+    radio.checked = radio.value === output;
+    radio.addEventListener('change', () => selectOutput(radio.value));
+  }
+
+  const bar = document.getElementById('progressBar');
+  bar.addEventListener('input', () => {
+    isSeeking = true;
+    document.getElementById('progressTime').textContent = formatTime(bar.value);
+  });
+  bar.addEventListener('change', () => {
+    isSeeking = false;
+    clientPlayback.seek(Number(bar.value));
+  });
+
+  renderPlayback();
+}
+
+async function loadServerPlayback() {
+  try {
+    const [state, queue] = await Promise.all(
+      ['/api/state', '/api/queue'].map(async url => (await fetch(url)).json()),
+    );
+    Object.assign(serverPlayback, { state, queue });
+    renderPlayback();
+  } catch (error) {
+    console.error('Error loading the server playback:', error);
   }
 }
 
@@ -292,25 +397,9 @@ function renderQueue(queue) {
           ${item.track_artist ? `<span class="queue-item-artist">${escapeHtml(item.track_artist)}</span>` : ''}
           <span class="queue-item-source">${escapeHtml(item.source_name)}</span>
         </div>
-        <button class="queue-remove-button" onclick="removeFromQueue(${index})">Remove</button>
+        <button class="queue-remove-button" onclick="playback().removeFromQueue(${index})">Remove</button>
       </li>
     `).join('');
-  }
-}
-
-async function addToQueue(sourceIndex, trackIndex) {
-  try {
-    const response = await fetch('/api/queue/add', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ source_index: sourceIndex, track_index: trackIndex }),
-    });
-    if (!response.ok) {
-      const error = await response.text();
-      console.error('Error adding to queue:', error);
-    }
-  } catch (error) {
-    console.error('Error adding to queue:', error);
   }
 }
 
@@ -322,26 +411,6 @@ function downloadTrack(sourceIndex, trackIndex) {
   link.href = `/api/source/${sourceIndex}/track/${trackIndex}/download`;
   link.download = '';
   link.click();
-}
-
-async function removeFromQueue(index) {
-  try {
-    const response = await fetch(`/api/queue/remove/${index}`, { method: 'POST' });
-    if (!response.ok) {
-      const error = await response.text();
-      console.error('Error removing from queue:', error);
-    }
-  } catch (error) {
-    console.error('Error removing from queue:', error);
-  }
-}
-
-async function clearQueue() {
-  try {
-    await fetch('/api/queue/clear', { method: 'POST' });
-  } catch (error) {
-    console.error('Error clearing queue:', error);
-  }
 }
 
 async function uploadFolder() {
@@ -448,33 +517,45 @@ function renderState(state) {
   document.getElementById('status').innerHTML = statusText;
 }
 
+function loadEverything() {
+  loadStreams();
+  loadSources();
+  loadServerPlayback();
+}
+
 function connectToEvents() {
   const eventSource = new EventSource('/api/notifications');
 
+  // Notifications sent while there was no connection are lost: a phone was
+  // asleep, or the server restarted. Catch up once it is back.
+  let wasDisconnected = false;
+  eventSource.onerror = () => { wasDisconnected = true; };
+  eventSource.onopen = () => {
+    if (wasDisconnected) loadEverything();
+    wasDisconnected = false;
+  };
+
   eventSource.onmessage = function (event) {
     const data = JSON.parse(event.data);
-    
+
     if (data.type === 'playerState') {
-      renderState(data);
+      serverPlayback.state = data;
+      renderPlayback();
     } else if (data.type === 'libraryUpdated') {
       // Sent repeatedly while a scan fills the library, so both lists grow
       // as folders are read.
       loadStreams();
       loadSources();
     } else if (data.type === 'queueUpdated') {
-      renderQueue(data.queue);
+      serverPlayback.queue = data.queue;
+      renderPlayback();
     }
   }
 };
 
 // Initial load
 document.addEventListener('DOMContentLoaded', () => {
-  loadStreams();
-  loadSources();
-  loadQueue();
+  setUpPlayback();
+  loadEverything();
   connectToEvents();
-  fetch('/api/state')
-    .then(response => response.json())
-    .then(renderState)
-    .catch(error => console.error('Error fetching initial status:', error));
-}); 
+});

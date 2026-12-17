@@ -19,6 +19,8 @@ struct StreamInfo {
     name: String,
     logo_svg: Option<String>,
     index: usize,
+    /// For client playback, where the browser connects to the station itself.
+    url: String,
 }
 
 #[derive(Serialize)]
@@ -40,6 +42,8 @@ struct TrackInfo {
     index: usize,
     format: Option<&'static str>,
     bitrate_kbps: Option<u32>,
+    /// The path relative to the library folder, which `/api/track` takes.
+    path: String,
 }
 
 #[derive(Serialize)]
@@ -97,6 +101,7 @@ async fn get_streams(
             name: stream.name.clone(),
             logo_svg: stream.logo_svg.clone(),
             index,
+            url: stream.url.clone(),
         })
         .collect();
     Json(streams)
@@ -178,6 +183,7 @@ async fn get_source_tracks(
             index: track_index,
             format: track.format.map(|format| format.label()),
             bitrate_kbps: track.bitrate_kbps,
+            path: player.library.relative_track_path(track),
         })
         .collect();
     Ok(Json(tracks))
@@ -359,6 +365,51 @@ async fn upload_folder(
     Ok(Json(json!({"success": true})))
 }
 
+/// Sends an audio file, or the part of it a Range header asks for. ServeFile
+/// streams the file instead of reading it into memory, and derives the content
+/// type from the extension.
+async fn serve_audio_file(
+    file_path: &std::path::Path,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    Ok(ServeFile::new(file_path)
+        .oneshot(request)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct TrackQuery {
+    /// The track's path relative to the library folder.
+    path: String,
+}
+
+/// Serves a track for client playback. It is addressed by path rather than by
+/// index, because a client's queue outlives the scans that shift the indices.
+async fn get_track(
+    State(server_state): State<ServerState>,
+    Query(query): Query<TrackQuery>,
+    request: Request,
+) -> Result<Response, StatusCode> {
+    // Take only the path from the library, so the player lock is not held
+    // while the file is sent.
+    let file_path = {
+        let player = server_state.player.lock().await;
+        match player.library.find_track_by_relative_path(&query.path) {
+            Some(track) => track.filename.clone(),
+            // Clients skip a track that doesn't exist, so one the scan may
+            // still find must not be reported as missing: after a restart
+            // they would skip through their whole queue.
+            None if !player.library.is_complete => {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+            None => return Err(StatusCode::NOT_FOUND),
+        }
+    };
+    serve_audio_file(&file_path, request).await
+}
+
 async fn download_track(
     State(server_state): State<ServerState>,
     Path((source_index, track_index)): Path<(usize, usize)>,
@@ -380,13 +431,7 @@ async fn download_track(
         .to_string_lossy()
         .to_string();
 
-    // ServeFile streams the file instead of reading it into memory, and
-    // derives the content type from the extension.
-    let mut response = ServeFile::new(&file_path)
-        .oneshot(request)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .into_response();
+    let mut response = serve_audio_file(&file_path, request).await?;
     if response.status().is_success() {
         response.headers_mut().insert(
             header::CONTENT_DISPOSITION,
@@ -494,6 +539,7 @@ pub async fn start_server(
         .route("/source/{index}/tracks", get(get_source_tracks))
         .route("/source/{index}/cover", get(get_source_cover))
         .route("/source/{index}/track/{track_index}/download", get(download_track))
+        .route("/track", get(get_track))
         .route("/play/stream/{index}", post(play_stream))
         .route("/play/source/{index}", post(play_source))
         .route("/play/source/{index}/{track_index}", post(play_source_track))

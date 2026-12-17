@@ -70,7 +70,8 @@ fn spawn_library_scan(
             }
         });
 
-        let player = player.blocking_lock();
+        let mut player = player.blocking_lock();
+        player.library.is_complete = true;
         player.library.log_sources();
         player.notify_library_updated();
         println!(

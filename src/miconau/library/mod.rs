@@ -816,6 +816,9 @@ pub struct Library {
     /// from outside the library and are kept apart in `streams`.
     pub sources: Vec<LibrarySource>,
     pub streams: Vec<Stream>,
+    /// Whether the scan filling this library is done. Until then, a track
+    /// that isn't in `sources` may simply not have been read yet.
+    pub is_complete: bool,
 }
 
 impl Library {
@@ -825,6 +828,7 @@ impl Library {
             folder: library_folder,
             sources: Vec::new(),
             streams: Vec::new(),
+            is_complete: false,
         }
     }
 
@@ -868,6 +872,40 @@ impl Library {
         Some((source, source.track(file_path)?))
     }
 
+    /// How clients refer to a track: its path relative to the library folder.
+    /// Unlike an index, it still means the same track after a scan or an
+    /// upload has added sources.
+    pub fn relative_track_path(&self, track: &Track) -> String {
+        track.filename
+            .strip_prefix(&self.folder)
+            .unwrap_or(&track.filename)
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// Finds the track `relative_track_path` gave `relative_path` for. Only
+    /// what the scan listed is found, however the path is written, so it is
+    /// safe to serve whatever this returns.
+    pub fn find_track_by_relative_path(&self, relative_path: &str) -> Option<&Track> {
+        let file_path = Path::new(&self.folder).join(relative_path);
+        let title = folder_title(file_path.parent()?, Path::new(&self.folder));
+        let folders = self
+            .sources
+            .iter()
+            .filter(|source| source.kind == SourceKind::Folder && source.title == title);
+        // During a scan a Playlist can be there before the Folders its tracks
+        // live in.
+        let playlists = self
+            .sources
+            .iter()
+            .filter(|source| source.kind == SourceKind::Playlist);
+
+        folders
+            .chain(playlists)
+            .flat_map(|source| &source.tracks)
+            .find(|track| self.relative_track_path(track) == relative_path)
+    }
+
     /// Logs the sources with the index each one is reachable at, both on the
     /// keyboard and in the web API.
     pub fn log_sources(&self) {
@@ -891,6 +929,7 @@ impl Library {
         for source in sources {
             library.insert_source(source);
         }
+        library.is_complete = true;
 
         library.log_sources();
         library
@@ -1886,5 +1925,72 @@ mod tests {
             .collect();
         assert_eq!(matching, vec!["Road trip"]);
     }
-}
 
+    #[test]
+    fn finds_every_track_by_its_relative_path() {
+        let library = TempLibrary::new("relative-path");
+        library
+            .file("root.mp3", "")
+            .file("Artist/Album/01 #1 100%?.mp3", "")
+            .file("Artist/Sigur Rós/01.flac", "");
+
+        let scanned = library.scan();
+        for source in &scanned.sources {
+            for track in &source.tracks {
+                let relative = scanned.relative_track_path(track);
+                assert!(!relative.starts_with('/'), "{}", relative);
+                let found = scanned.find_track_by_relative_path(&relative).unwrap();
+                assert_eq!(found.filename, track.filename);
+            }
+        }
+    }
+
+    /// The path comes from the network, so nothing but a listed track may be
+    /// reachable through it.
+    #[test]
+    fn finds_nothing_outside_the_listed_tracks() {
+        let library = TempLibrary::new("relative-path-outside");
+        library
+            .file("Music/Album/01.mp3", "")
+            .file("Music/Album/cover.jpg", "")
+            .file("Music/Album/.hidden.mp3", "")
+            .file("secret.mp3", "");
+
+        let root = library.path.join("Music");
+        let scanned = Library::new(root.to_str().unwrap().to_string());
+        assert!(scanned.find_track_by_relative_path("Album/01.mp3").is_some());
+
+        let secret = library.path.join("secret.mp3");
+        for path in [
+            "",
+            "/",
+            "Album",
+            "Album/cover.jpg",
+            "Album/.hidden.mp3",
+            "../secret.mp3",
+            "Album/../../secret.mp3",
+            secret.to_str().unwrap(),
+        ] {
+            assert!(scanned.find_track_by_relative_path(path).is_none(), "{}", path);
+        }
+    }
+
+    #[test]
+    fn finds_a_playlists_track_before_its_folder_is_scanned() {
+        let library = TempLibrary::new("relative-path-scanning");
+        library
+            .file("A/01.mp3", "")
+            .file("Mix.m3u", "A/01.mp3\n");
+
+        let mut scanned = library.scan();
+        scanned.sources.retain(|source| source.kind == SourceKind::Playlist);
+        assert!(scanned.find_track_by_relative_path("A/01.mp3").is_some());
+    }
+
+    #[test]
+    fn only_a_scanned_library_is_complete() {
+        let library = TempLibrary::new("complete");
+        assert!(!Library::empty(library.path.to_str().unwrap().to_string()).is_complete);
+        assert!(library.scan().is_complete);
+    }
+}

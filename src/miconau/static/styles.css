@@ -7,7 +7,7 @@ body {
     max-width: 800px;
     margin: 0 auto;
     padding: 20px;
-    padding-bottom: 140px;
+    padding-bottom: 220px;
     background-color: light-dark(white, black);
     color: light-dark(black, white);
 }
@@ -42,6 +42,81 @@ h1 {
 }
 #status {
     margin: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.panel-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+}
+
+/* The switch between server and client playback */
+.output {
+    display: flex;
+    flex-shrink: 0;
+    margin: 0;
+    padding: 0;
+    border: 1px solid light-dark(#ddd, #555);
+    border-radius: 5px;
+    overflow: hidden;
+    font-size: 0.85rem;
+
+    legend {
+        position: absolute;
+        clip-path: inset(50%);
+    }
+
+    input {
+        position: absolute;
+        opacity: 0;
+    }
+
+    span {
+        display: block;
+        padding: 0.6rem 0.75rem;
+        cursor: pointer;
+        white-space: nowrap;
+    }
+
+    input:checked + span {
+        background-color: #4CAF50;
+        color: white;
+    }
+
+    input:focus-visible + span {
+        outline: 2px solid currentColor;
+        outline-offset: -4px;
+    }
+}
+
+#playbackMessage {
+    margin: 0;
+    font-size: 0.85rem;
+    color: light-dark(#721c24, #ff6b6b);
+}
+#playbackMessage:empty {
+    display: none;
+}
+
+.progress {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.8rem;
+    font-variant-numeric: tabular-nums;
+
+    input {
+        flex-grow: 1;
+        min-width: 0;
+        height: 24px;
+        margin: 0;
+        accent-color: #4CAF50;
+    }
+}
+.progress[hidden] {
+    display: none;
 }
 .controls {
     display: flex;

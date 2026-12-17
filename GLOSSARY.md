@@ -1,6 +1,6 @@
 # Miconau
 
-A MIDI-controlled audio player: white keys start music from the library or a radio stream, black keys control playback.
+A MIDI-controlled audio player that also streams its library to other devices: white keys start music from the library or a radio stream, black keys control playback.
 
 ## Language
 
@@ -28,4 +28,23 @@ Anything a white key can start: a Stream, a Folder or a Playlist.
 _Avoid_: Collection, tracklist, album
 
 **Active source**:
-The Folder or Playlist that was last started, and the one "now playing" names. There is none while a Stream plays or after a stop.
+The Folder or Playlist that a playback last started, and the one its "now playing" names. There is none while a Stream plays or after a stop.
+
+**Client**:
+A browser with the web UI open.
+_Avoid_: Device, remote, user
+
+**Server playback**:
+Music played by the machine miconau runs on. There is one, shared by every client, and it is the only playback MIDI keys control.
+_Avoid_: Local playback
+
+**Client playback**:
+Music played by a client itself. It is private to that client: neither the server nor other clients know of it.
+_Avoid_: Local playback, browser mode
+
+**Output**:
+Which playback a client's controls act on: server playback or its own client playback.
+_Avoid_: Mode, target
+
+**Queue**:
+The tracks that play after the current one. Server playback has one, and so does every client playback.
